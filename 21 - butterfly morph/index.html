@@ -1,0 +1,2913 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Butterfly Square (WebGL)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #f3f0e8; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hint { position: fixed; bottom: 14px; right: 16px; font: 12px/1.4 system-ui, sans-serif; color: #0006; user-select: none; }
+  /* top-right corner: [Reset view] [fps] */
+  #topRight { position: fixed; top: 12px; right: 14px; z-index: 2; display: flex; gap: 6px; align-items: flex-start; pointer-events: none; }
+  #resetView {
+    pointer-events: auto; display: flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px 0 7px;
+    border: 1px solid #0002; border-radius: 6px; background: #fffc; color: #111; backdrop-filter: blur(6px);
+    font: 12px system-ui, sans-serif; cursor: pointer;
+  }
+  #resetView:hover { background: #fff; border-color: #0004; }
+  #resetView svg { width: 14px; height: 14px; }
+  #resetView[hidden] { display: none; }
+  #fps {
+    padding: 4px 8px; border-radius: 6px;
+    background: #000a; color: #fff; font: 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+    pointer-events: none; user-select: none; z-index: 2; white-space: pre;
+  }
+  #fps[hidden] { display: none; }
+  #menuBtn {
+    position: fixed; bottom: 14px; left: 14px; width: 36px; height: 36px; padding: 0;
+    border: 1px solid #0002; border-radius: 10px; background: #fffc; color: #111;
+    display: grid; place-items: center; cursor: pointer; backdrop-filter: blur(6px);
+  }
+  #menuBtn:hover, #menuBtn[aria-expanded="true"] { background: #fff; border-color: #0004; }
+  #menuBtn svg { width: 18px; height: 18px; }
+  #menu {
+    position: fixed; bottom: 58px; left: 14px; width: 300px; max-width: calc(100vw - 28px); box-sizing: border-box; padding: 12px;
+    background: #fffffff2; border: 1px solid #0002; border-radius: 12px;
+    box-shadow: 0 8px 24px #0002; font: 13px/1.4 system-ui, sans-serif; color: #111;
+    max-height: calc(100vh - 72px); overflow-y: auto;   /* scrolls when taller than the window */
+  }
+  #menu[hidden] { display: none; }
+  .row { display: flex; flex-direction: column; gap: 6px; }
+  .row + .row, #fxRows > .row:first-child, #fxRows + .note { margin-top: 12px; }
+  .note { margin-top: 6px; font-size: 11px; color: #0007; }
+  #textInput { font: inherit; padding: 7px 10px; border: 1px solid #0002; border-radius: 8px; background: #fff; color: #111; outline: none; }
+  #textInput:focus { border-color: #0005; }
+  #textInput[hidden] { display: none; }
+  .note:empty { display: none; }
+  .note + .row { margin-top: 14px; }
+  .row > label { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: #0008; }
+  .seg { display: flex; flex-wrap: wrap; background: #0000000d; border-radius: 8px; padding: 2px; }
+  .seg button {
+    flex: 1; border: 0; background: none; padding: 6px 8px; border-radius: 6px; white-space: nowrap;
+    font: inherit; color: #0009; cursor: pointer;
+  }
+  .seg button[aria-pressed="true"] { background: #fff; color: #111; box-shadow: 0 1px 3px #0002; }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="topRight">
+  <button id="resetView" hidden title="Reset zoom and pan (0)">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><circle cx="12" cy="12" r="2.5"/>
+    </svg>Reset view
+  </button>
+  <div id="fps" hidden></div>
+</div>
+<div id="hint"></div>
+<button id="menuBtn" aria-label="Settings" aria-expanded="false" aria-controls="menu">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+    <path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>
+  </svg>
+</button>
+<div id="menu" hidden>
+  <div class="row">
+    <label>Shape</label>
+    <div class="seg" id="shapeSeg"></div>
+    <input id="textInput" type="text" maxlength="24" spellcheck="false" placeholder="Type some text, then Enter" hidden>
+    <div class="note" id="shapeNote"></div>
+  </div>
+  <div class="row">
+    <label>Tiling</label>
+    <div class="seg" id="tilingSeg"></div>
+    <div class="note" id="tilingNote"></div>
+  </div>
+  <div class="row">
+    <label>Creature</label>
+    <div class="seg" id="creatureSeg"></div>
+  </div>
+  <div class="row">
+    <label>Background</label>
+    <div class="seg" id="bgSeg"></div>
+  </div>
+  <div id="fxRows"></div>
+  <div class="note" id="fxNote"></div>
+  <div class="row">
+    <label>Display</label>
+    <div class="seg"><button id="fpsBtn" aria-pressed="false">FPS counter</button></div>
+  </div>
+</div>
+<script>
+'use strict';
+// WebGL 2 version of Butterfly Square. Everything is drawn on the GPU:
+//  - each butterfly is one instance of a 96-point triangle fan; a vertex shader morphs it
+//    between its grid cell and the butterfly outline, flaps and rotates it;
+//  - bodies, antennae, the solid shape and flowers are drawn with distance fields;
+//  - backgrounds are shaders plus instanced sprites; the scene renders into a multisampled
+//    framebuffer, and the ink/shimmer/post effects read it straight from the GPU.
+// The CPU only runs the timeline and the small background simulations (clouds, grid, grass).
+
+// ---- config ----
+const N = 14;        // square: grid cells per side
+const K = 192;       // points per outline (morph resolution; high enough for thin shards' corners)
+const RR = 0.11;     // square corner radius, fraction of size
+const T = 11.2;      // loop length, seconds
+const params = new URLSearchParams(location.search);
+const QR_TEXT = params.get('qr') || 'https://example.com';
+
+const cv = document.getElementById('c');
+const hint = document.getElementById('hint');
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, premultipliedAlpha: false });
+if (!gl) { hint.textContent = 'This version needs WebGL 2.'; throw new Error('WebGL 2 unavailable'); }
+
+let W, H, S, DPR, PW, PH;   // CSS size, shape size, device pixel ratio, device-pixel size
+// Zoom (scroll wheel): a camera on the shape and swarm; the background stays put. S is the zoomed shape
+// size and (CX, CY) the shape's centre on screen; both ease toward the wheel's targets every frame.
+let S0 = 1, zoom = 1, zoomT = 1, camX = 0, camY = 0, camXT = 0, camYT = 0, CX = 0, CY = 0;
+const resetViewBtn = document.getElementById('resetView');   // early: resize() → applyZoom() uses it
+
+let seed = 7;
+const rnd = () => (seed = (seed * 16807) % 2147483647, (seed - 1) / 2147483646);
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const ease = x => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+const lerp = (a, b, t) => a + (b - a) * t;
+const D = Math.PI / 180;
+
+// ---- outlines ----
+const COS = new Float32Array(K), SIN = new Float32Array(K);
+for (let k = 0; k < K; k++) { const th = k / K * Math.PI * 2; COS[k] = Math.cos(th); SIN[k] = Math.sin(th); }
+
+const BF = new Float32Array(K);   // butterfly silhouette as a radial function (head up)
+const gauss = (a, mu, w) => { const d = wrap(a - mu); return Math.exp(-d * d / (2 * w * w)); };
+for (let k = 0; k < K; k++) {
+  const th = k / K * Math.PI * 2;
+  const r = 0.1
+    + 1.0  * gauss(th,   42 * D, 24 * D) + 1.0  * gauss(th,  138 * D, 24 * D)   // forewings
+    + 0.65 * gauss(th,  -58 * D, 19 * D) + 0.65 * gauss(th, -122 * D, 19 * D)   // hindwings
+    + 0.25 * gauss(th,   12 * D, 14 * D) + 0.25 * gauss(th,  168 * D, 14 * D)   // fuller wing edge
+    - 0.12 * gauss(th,   90 * D,  9 * D) - 0.12 * gauss(th,  -90 * D,  9 * D);  // notch at body
+  BF[k] = Math.max(0.05, r);
+}
+// Bird, seen from above: long swept-back wings, small head, forked tail.
+const BIRD = new Float32Array(K);
+for (let k = 0; k < K; k++) {
+  const th = k / K * Math.PI * 2;
+  BIRD[k] = 0.16
+    + 0.95 * gauss(th,  -4 * D, 11 * D) + 0.95 * gauss(th, 184 * D, 11 * D)   // long wings
+    + 0.4  * gauss(th,  12 * D, 26 * D) + 0.4  * gauss(th, 168 * D, 26 * D)   // broad wing roots
+    + 0.22 * gauss(th,  90 * D, 14 * D)                                       // head
+    + 0.36 * gauss(th, -76 * D, 7 * D)  + 0.36 * gauss(th, -104 * D, 7 * D)   // forked tail
+    + 0.18 * gauss(th, -90 * D, 18 * D);
+}
+// Fish, seen from above like a koi: rounded head, body tapering to a slim tail base, and a pair
+// of pectoral fins. The tail fin is drawn separately (body shader) so it can fan out and flick.
+const FISH = new Float32Array(K);
+const superEllipse = (th, a, b, n) => 1 / Math.pow(Math.pow(Math.abs(Math.cos(th)) / a, n) + Math.pow(Math.abs(Math.sin(th)) / b, n), 1 / n);
+for (let k = 0; k < K; k++) {
+  const th = k / K * Math.PI * 2;
+  const body = Math.sin(th) > 0 ? superEllipse(th, 0.25, 0.5, 2.3)   // head: round
+                                : superEllipse(th, 0.25, 0.8, 1.5);  // back: tapering
+  FISH[k] = body
+    + 0.2 * gauss(th, 6 * D, 8 * D) + 0.2 * gauss(th, 174 * D, 8 * D)     // pectoral fins
+    + 0.06 * gauss(th, -32 * D, 8 * D) + 0.06 * gauss(th, -148 * D, 8 * D); // small pelvic fins
+}
+// Manta ray, seen from above, drawn as a polygon (pointed wingtips, straight leading edges,
+// two horn-like head fins) and converted to the radial outline by casting rays from the centre.
+// The long whip tail is drawn separately (body shader). Points are x right, y up (forward).
+function radialFromPolygon(pts) {
+  const out = new Float32Array(K);
+  for (let k = 0; k < K; k++) {
+    const dx = COS[k], dy = SIN[k];
+    let best = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const [ax, ay] = pts[i], [bx, by] = pts[(i + 1) % pts.length];
+      const ex = bx - ax, ey = by - ay, den = dx * ey - dy * ex;
+      if (Math.abs(den) < 1e-9) continue;
+      const tr = (ax * ey - ay * ex) / den, u = (ax * dy - ay * dx) / den;   // ray distance, edge param
+      if (tr > 0 && u >= 0 && u <= 1) best = Math.max(best, tr);
+    }
+    out[k] = best;
+  }
+  return out;
+}
+const MANTA_HALF = [   // right half, front centre → tail
+  [0, 0.34], [0.06, 0.37], [0.11, 0.53], [0.15, 0.5], [0.17, 0.36], [0.26, 0.3],
+  [0.6, 0.14], [1.08, -0.1], [0.92, -0.16], [0.7, -0.2], [0.46, -0.28], [0.26, -0.38], [0.1, -0.48], [0, -0.5],
+];
+const MANTA = radialFromPolygon([...MANTA_HALF, ...MANTA_HALF.slice(1, -1).reverse().map(([x, y]) => [-x, y])]);
+// Eyeball: just a circle here (its dark rim); the shaded, rolling ball is drawn by the body shader.
+const EYE = new Float32Array(K).fill(0.62);
+const CREATURES = [['butterfly', 'Butterfly', BF], ['bird', 'Bird', BIRD], ['fish', 'Fish', FISH], ['manta', 'Manta ray', MANTA], ['eye', 'Eyeball', EYE], ['eight', '8-ball', EYE]];
+const BSIZE = 0.85 / 14;   // creature size, fraction of S
+
+// ---- shapes ----
+// A shape is a list of cells in the -0.5..0.5 box; each cell's outline is K radii
+// (the cell box clipped by the shape). All outlines go into one float texture, one row each.
+let cellRows = CREATURES.length;   // rows 0.. of the outline texture hold the creature outlines
+// One grid cell: the square around (cx, cy), side c, clipped by the shape. Squares that only partly
+// overlap the shape count too (otherwise the curved edges come out as a staircase the landed pieces
+// never fill), and the outline is traced from the centre of the part that's inside. Null if none is.
+function clipCell(cx, cy, c, inside) {
+  const SS = 7;
+  let n = 0, sx = 0, sy = 0;
+  const pts = [];
+  for (let a = 0; a < SS; a++) for (let b = 0; b < SS; b++) {
+    // (samples include the square's border, so a sliver of shape just past a grid line still counts)
+    const x = cx + (a / (SS - 1) - 0.5) * c, y = cy + (b / (SS - 1) - 0.5) * c;
+    if (inside(x, y)) { n++; sx += x; sy += y; pts.push([x, y]); }
+  }
+  if (!n) return null;
+  const e = c / 2 * 1.015;   // a hair of overlap so neighbours leave no seams
+  // The piece is a star outline (one radius per direction) around (hx, hy), so it can only fill what
+  // that point sees without leaving the shape.
+  const ray = (hx, hy, k, steps, fine) => {
+    const dx = Math.cos(k), dy = -Math.sin(k);
+    const tx = dx > 1e-9 ? (cx + e - hx) / dx : dx < -1e-9 ? (cx - e - hx) / dx : Infinity;
+    const ty = dy > 1e-9 ? (cy + e - hy) / dy : dy < -1e-9 ? (cy - e - hy) / dy : Infinity;
+    const t = Math.min(tx, ty);
+    // Walk out to the first exit (all the way: the far end being inside doesn't mean the path is,
+    // e.g. across a letter's inner corner), then bisect it.
+    let lo = 0, hi = t;
+    for (let q = 1; q <= steps; q++) { const m = t * q / steps; if (!inside(hx + dx * m, hy + dy * m)) { hi = m; break; } lo = m; }
+    if (lo === t) return t;
+    for (let q = 0; q < fine; q++) { const m = (lo + hi) / 2; inside(hx + dx * m, hy + dy * m) ? lo = m : hi = m; }
+    return lo;
+  };
+  let hx = cx, hy = cy;
+  if (n < SS * SS) {
+    // An edge cell: centre on the part that's inside, and where that part is concave (an inner
+    // corner of a letter) on whichever inside point sees the most of it.
+    const KC = 40;
+    const seen = (x, y) => {
+      const r = Array.from({ length: KC }, (_, k) => ray(x, y, k / KC * 2 * Math.PI, 8, 4));
+      let m = 0;
+      for (const [px, py] of pts) {
+        const d = Math.hypot(px - x, py - y), a = Math.atan2(-(py - y), px - x);
+        if (d <= r[((Math.round(a / (2 * Math.PI) * KC) % KC) + KC) % KC] * 1.05 + 1e-9) m++;
+      }
+      return m;
+    };
+    const gx = sx / n, gy = sy / n;
+    let best = inside(gx, gy) ? seen(gx, gy) : -1;
+    hx = gx; hy = gy;
+    if (best < n) for (let i = 0; i < pts.length && best < n - 0.01; i += 2) {   // every other sample is plenty
+      const [px, py] = pts[i];
+      const m = seen(px, py) - 1e-3 * Math.hypot(px - gx, py - gy) / c;   // ties: nearer the centre
+      if (m > best) { best = m; hx = px; hy = py; }
+    }
+  }
+  const sq = new Float32Array(K);
+  for (let k = 0; k < K; k++) sq[k] = Math.max(ray(hx, hy, k / K * 2 * Math.PI, 16, 20), c * 0.02);
+  return { hx, hy, sq };
+}
+function buildShape(name, n, isCell, inside, extra) {
+  const c = 1 / n, cells = [];
+  for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+    const hx = -0.5 + (i + 0.5) * c, hy = -0.5 + (j + 0.5) * c;
+    if (!isCell(i, j, hx, hy)) continue;
+    const cl = clipCell(hx, hy, c, inside);
+    if (cl) cells.push({ ...cl, row: cellRows++ });
+  }
+  return { name, cells, ...extra };
+}
+function insideRounded(x, y) {
+  if (Math.abs(x) > 0.5 || Math.abs(y) > 0.5) return false;
+  const e = 0.5 - RR, qx = Math.abs(x) - e, qy = Math.abs(y) - e;
+  return qx <= 0 || qy <= 0 || qx * qx + qy * qy <= RR * RR;
+}
+const insideCircle = (x, y) => x * x + y * y <= 0.25;
+// Crescent moon: the unit disc with a smaller, offset disc bitten out of it (opening to the upper right).
+const MOON_BX = 0.2, MOON_BY = -0.12, MOON_BR = 0.42;
+const moonSD = (x, y) => Math.max(Math.hypot(x, y) - 0.5, MOON_BR - Math.hypot(x - MOON_BX, y - MOON_BY));
+const insideMoon = (x, y) => moonSD(x, y) <= 0;
+
+// Voronoi tiling: scatter sites inside the shape, relax them (Lloyd: move each site to the centre
+// of its cell, a few times) so cells come out irregular but even-sized, then trace each cell's
+// outline from its site. A Voronoi cell is convex and contains its site, and clipping it by a
+// convex shape keeps it convex, so the one-radius-per-direction outline represents it exactly.
+// Pass `opts.sites` to use given sites as-is (no relaxation), `opts.out` to give each cell its
+// own take-off time, and `opts.density` (x, y → relative density) to make cells smaller where it's
+// higher: sites are scattered in proportion to it and the relaxation is density-weighted, which keeps
+// the size gradient while still smoothing the cells.
+function voronoiShape(name, inside, count, extra, opts = {}) {
+  let sd = 20251;
+  const r = () => (sd = (sd * 16807) % 2147483647) / 2147483647;
+  let pts = opts.sites || [];
+  if (opts.sites) count = pts.length;
+  const dens = opts.density || (() => 1);
+  let maxD = 0;
+  for (let i = 0; i <= 40; i++) for (let j = 0; j <= 40; j++) maxD = Math.max(maxD, dens(i / 40 - 0.5, j / 40 - 0.5));
+  const [bw, bh] = opts.box || [1, 1];   // area to scatter sites in (centred)
+  while (pts.length < count) {
+    const x = (r() - 0.5) * bw, y = (r() - 0.5) * bh;
+    if (inside(x, y) && r() * maxD < dens(x, y)) pts.push([x, y]);
+  }
+  const Gx = Math.round(150 * bw), Gy = Math.round(150 * bh), samples = [];
+  for (let i = 0; i < Gx; i++) for (let j = 0; j < Gy; j++) {
+    const x = (-0.5 + (i + 0.5) / Gx) * bw, y = (-0.5 + (j + 0.5) / Gy) * bh;
+    if (inside(x, y)) samples.push(x, y, dens(x, y));
+  }
+  for (let it = 0; it < (opts.sites ? 0 : 12); it++) {
+    const sx = new Float64Array(count), sy = new Float64Array(count), n = new Float64Array(count);
+    for (let s = 0; s < samples.length; s += 3) {
+      const x = samples[s], y = samples[s + 1], w = samples[s + 2];
+      let best = 0, bd = Infinity;
+      for (let i = 0; i < count; i++) { const dx = x - pts[i][0], dy = y - pts[i][1], d = dx * dx + dy * dy; if (d < bd) { bd = d; best = i; } }
+      sx[best] += x * w; sy[best] += y * w; n[best] += w;
+    }
+    pts = pts.map((p, i) => n[i] ? [sx[i] / n[i], sy[i] / n[i]] : p);
+  }
+  const cells = pts.map(([hx, hy], i) => {
+    const sq = new Float32Array(K);
+    for (let k = 0; k < K; k++) {
+      const dx = COS[k], dy = -SIN[k];
+      let t = 0.75;
+      for (let j = 0; j < count; j++) {   // nearest bisector with another site along this ray
+        if (j === i) continue;
+        const ox = pts[j][0] - hx, oy = pts[j][1] - hy, dd = dx * ox + dy * oy;
+        if (dd > 1e-9) t = Math.min(t, (ox * ox + oy * oy) / (2 * dd));
+      }
+      // Walk out to the first exit (a concave shape — text, the moon — can be left and re-entered
+      // along one ray), then bisect it.
+      let lo = 0, hi = t;
+      for (let q = 1; q <= 16; q++) { const m = t * q / 16; if (!inside(hx + dx * m, hy + dy * m)) { hi = m; break; } lo = m; }
+      if (lo < t) {
+        for (let q = 0; q < 20; q++) { const m = (lo + hi) / 2; inside(hx + dx * m, hy + dy * m) ? lo = m : hi = m; }
+        t = lo;
+      }
+      sq[k] = t + 0.002;   // tiny overlap hides hairline seams
+    }
+    const cell = { hx, hy, sq, row: cellRows++ };
+    if (opts.out) cell.out = opts.out(hx, hy);
+    return cell;
+  });
+  return { name, cells, ...extra };
+}
+
+// Gradient: big cells in the middle, fine ones at the rim (density rises steeply toward the edge).
+const edgeSquare = (x, y) => Math.max(Math.abs(x), Math.abs(y)) / 0.5;   // 0 centre → 1 edge
+const edgeCircle = (x, y) => Math.hypot(x, y) / 0.5;
+const edgeMoon = (x, y) => 1 + moonSD(x, y) / 0.15;   // 0 along the thick middle of the crescent → 1 at its edge
+const gradientDensity = edge => (x, y) => 1 + 14 * Math.pow(Math.min(1, edge(x, y)), 3);
+
+// Sunflower: sites on the golden-angle spiral of a sunflower head (seed i at radius ∝ √i, turned
+// by 137.5° each step), kept unrelaxed so the spiral arms show. Pieces peel off in a sweeping spiral.
+const GOLDEN = Math.PI * (3 - Math.sqrt(5));
+function sunflowerShape(name, inside, n, rMax, extra) {
+  const sites = [];
+  for (let i = 0; i < n; i++) {
+    const rr = rMax * Math.sqrt((i + 0.5) / n), a = i * GOLDEN;
+    const x = rr * Math.cos(a), y = rr * Math.sin(a);
+    if (inside(x, y)) sites.push([x, y]);
+  }
+  const out = (x, y) => {
+    const rr = Math.hypot(x, y), a = Math.atan2(y, x) / (Math.PI * 2);
+    return 0.9 + 0.75 * (((a - rr * 1.6) % 1 + 1) % 1) + (0.5 - rr) * 0.6;
+  };
+  return voronoiShape(name, inside, 0, extra, { sites, out });
+}
+
+// Shards: the shape breaks like struck glass. Straight cracks radiate from an impact point, rings of
+// cracks cross them (closer together near the impact), and a few random fractures split the
+// biggest pieces. Every cut is a straight line, so every shard stays convex. Shards leave starting
+// at the impact. Polygons here are in the -0.5..0.5 box, y down.
+function polyArea(pl) { let a = 0; for (let i = 0; i < pl.length; i++) { const [x1, y1] = pl[i], [x2, y2] = pl[(i + 1) % pl.length]; a += x1 * y2 - x2 * y1; } return a / 2; }
+function polyCentroid(pl) {
+  let cx = 0, cy = 0, a = 0;
+  for (let i = 0; i < pl.length; i++) {
+    const [x1, y1] = pl[i], [x2, y2] = pl[(i + 1) % pl.length], c = x1 * y2 - x2 * y1;
+    a += c; cx += (x1 + x2) * c; cy += (y1 + y2) * c;
+  }
+  return [cx / (3 * a), cy / (3 * a)];
+}
+function splitPoly(pl, px, py, nx, ny) {   // split a convex polygon by the line through (px,py) with normal n
+  const a = [], b = [];
+  for (let i = 0; i < pl.length; i++) {
+    const c = pl[i], d = pl[(i + 1) % pl.length];
+    const dc = (c[0] - px) * nx + (c[1] - py) * ny, dd = (d[0] - px) * nx + (d[1] - py) * ny;
+    (dc >= 0 ? a : b).push(c);
+    if (dc * dd < 0) { const t = dc / (dc - dd), q = [c[0] + (d[0] - c[0]) * t, c[1] + (d[1] - c[1]) * t]; a.push(q); b.push(q); }
+  }
+  return [a, b].filter(q => q.length >= 3 && Math.abs(polyArea(q)) > 1e-7);
+}
+function shardShape(name, boundary, inside, extra, opts = {}) {
+  let sd = 777;
+  const r = () => (sd = (sd * 16807) % 2147483647) / 2147483647;
+  const [ix, iy] = opts.impact || [0.07, -0.05];   // impact point, a little off centre
+  let pieces = [boundary];
+  const NR = 9;   // radial cracks: full lines through the impact → 2·NR wedges
+  for (let i = 0; i < NR; i++) {
+    const a = (i + (r() - 0.5) * 0.8) * Math.PI / NR;
+    pieces = pieces.flatMap(pl => splitPoly(pl, ix, iy, Math.cos(a), Math.sin(a)));
+  }
+  for (let rad = 0.05; rad < 0.85; rad *= 1.55) {   // ring cracks, per wedge, slightly skewed
+    pieces = pieces.flatMap(pl => {
+      const [cx, cy] = polyCentroid(pl), d = Math.hypot(cx - ix, cy - iy) || 1;
+      const ang = Math.atan2(cy - iy, cx - ix) + (r() - 0.5) * 0.5, rr = rad * (0.88 + r() * 0.24);
+      return splitPoly(pl, ix + (cx - ix) / d * rr, iy + (cy - iy) / d * rr, Math.cos(ang), Math.sin(ang));
+    });
+  }
+  // Non-convex shape (moon): the glass was cracked as the convex `boundary`; drop the shards that
+  // miss the shape entirely before the extra fractures, so those go where the pieces actually are.
+  const overlaps = pl => {
+    let x0 = 1, x1 = -1, y0 = 1, y1 = -1;
+    for (const [x, y] of pl) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    for (let i = 0; i <= 12; i++) for (let j = 0; j <= 12; j++) {
+      const x = x0 + (x1 - x0) * i / 12, y = y0 + (y1 - y0) * j / 12;
+      if (inConvex(pl, x, y) && inside(x, y)) return true;
+    }
+    return false;
+  };
+  if (opts.clip) pieces = pieces.filter(overlaps);
+  for (let i = 0; i < (opts.fractures ?? 14); i++) {   // random fractures through the biggest shards
+    pieces.sort((p, q) => Math.abs(polyArea(q)) - Math.abs(polyArea(p)));
+    const [cx, cy] = polyCentroid(pieces[0]), a = r() * Math.PI;
+    pieces.splice(0, 1, ...splitPoly(pieces[0], cx, cy, Math.cos(a), Math.sin(a)));
+  }
+  if (opts.clip) return { name, cells: pieces.flatMap(pl => clippedShards(pl, inside, ix, iy)), cracked: true, ...extra };
+  const cells = pieces.map(pl => {
+    const [hx, hy] = polyCentroid(pl), sq = new Float32Array(K);
+    for (let k = 0; k < K; k++) {   // outline: ray from the centroid to the shard's edge
+      const dx = COS[k], dy = -SIN[k];
+      let best = 0;
+      for (let i = 0; i < pl.length; i++) {
+        const [ax, ay] = pl[i], [bx, by] = pl[(i + 1) % pl.length];
+        const ex = bx - ax, ey = by - ay, den = dx * ey - dy * ex;
+        if (Math.abs(den) < 1e-12) continue;
+        const ox = ax - hx, oy = ay - hy, tr = (ox * ey - oy * ex) / den, u = (ox * dy - oy * dx) / den;
+        if (tr > 0 && u >= -1e-9 && u <= 1 + 1e-9) best = Math.max(best, tr);
+      }
+      // Crack or border? Just past a crack there's another shard; past the border there's nothing.
+      // Border rays are stored negative so the shader can draw crack lines only on real cracks.
+      const onBorder = !inside(hx + dx * (best + 0.006), hy + dy * (best + 0.006));
+      sq[k] = (best + 0.002) * (onBorder ? -1 : 1);
+    }
+    return { hx, hy, sq, row: cellRows++, out: 0.9 + Math.hypot(hx - ix, hy - iy) * 1.5 };
+  });
+  return { name, cells, cracked: true, ...extra };
+}
+// A convex shard clipped by a non-convex shape can fall apart into separate bits: find them on a fine
+// grid (connected components), and give each bit its own cell, centred on its own centroid. Outlines
+// are ray-marched (first exit from the centre, then refined); border flags work as in shardShape.
+function clippedShards(pl, inside, ix, iy) {
+  let x0 = 1, x1 = -1, y0 = 1, y1 = -1;
+  for (const [x, y] of pl) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  const h = 0.004, W = Math.ceil((x1 - x0) / h) + 1, H = Math.ceil((y1 - y0) / h) + 1;
+  const inPiece = (x, y) => inConvex(pl, x, y) && inside(x, y);
+  const lab = new Int32Array(W * H).fill(-1), comps = [];
+  for (let s = 0; s < W * H; s++) {
+    if (lab[s] !== -1) continue;
+    const sx0 = x0 + (s % W) * h, sy0 = y0 + Math.floor(s / W) * h;
+    if (!inPiece(sx0, sy0)) { lab[s] = -2; continue; }
+    const pts = [], stack = [s]; lab[s] = comps.length;
+    while (stack.length) {
+      const c = stack.pop(), ci = c % W, cj = (c - ci) / W;
+      pts.push([x0 + ci * h, y0 + cj * h]);
+      for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const ni = ci + di, nj = cj + dj, n = nj * W + ni;
+        if (ni < 0 || nj < 0 || ni >= W || nj >= H || lab[n] !== -1) continue;
+        if (inPiece(x0 + ni * h, y0 + nj * h)) { lab[n] = comps.length; stack.push(n); } else lab[n] = -2;
+      }
+    }
+    comps.push(pts);
+  }
+  return comps.filter(pts => pts.length >= 6).map(pts => {
+    let hx = 0, hy = 0;
+    for (const [x, y] of pts) { hx += x; hy += y; }
+    hx /= pts.length; hy /= pts.length;
+    if (!inPiece(hx, hy)) {   // centroid fell outside (curved bit): use the sample nearest to it
+      let bd = Infinity, b = pts[0];
+      for (const q of pts) { const d = (q[0] - hx) ** 2 + (q[1] - hy) ** 2; if (d < bd) { bd = d; b = q; } }
+      [hx, hy] = b;
+    }
+    const sq = new Float32Array(K);
+    for (let k = 0; k < K; k++) {
+      const dx = COS[k], dy = -SIN[k];
+      let lo = 0, hi = 0;
+      while (hi < 0.9 && inPiece(hx + dx * (hi + 0.002), hy + dy * (hi + 0.002))) hi += 0.002;
+      lo = hi; hi += 0.002;
+      for (let q = 0; q < 16; q++) { const m = (lo + hi) / 2; inPiece(hx + dx * m, hy + dy * m) ? lo = m : hi = m; }
+      const onBorder = !inside(hx + dx * (lo + 0.006), hy + dy * (lo + 0.006));
+      sq[k] = (lo + 0.002) * (onBorder ? -1 : 1);
+    }
+    return { hx, hy, sq, row: cellRows++, out: 0.9 + Math.hypot(hx - ix, hy - iy) * 1.5 };
+  });
+}
+
+// Rings: concentric rings cut into wedges (wedge count grows with circumference so pieces stay about
+// square), every other ring offset by half a wedge like brickwork, with a disc in the middle. The square
+// version is the same pattern clipped to the rounded square. Peels ring by ring from the outside,
+// sweeping around each ring. Wedges aren't strictly convex (curved inner edge) but they're narrow enough
+// that their whole outline is visible from the centre, which is all the outline format needs.
+function ringShape(name, inside, rMax, width, extra) {
+  const cells = [];
+  const addPiece = (r0, r1, a0, a1, ring) => {
+    const inPiece = (x, y) => {
+      const rr = Math.hypot(x, y);
+      if (rr < r0 || rr > r1 || !inside(x, y)) return false;
+      if (a1 - a0 >= Math.PI * 2 - 1e-9) return true;
+      const a = (((Math.atan2(y, x) - a0) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+      return a <= a1 - a0;
+    };
+    // centroid by sampling the sector (area-weighted)
+    let sx = 0, sy = 0, n = 0;
+    for (let i = 0; i < 14; i++) for (let j = 0; j < 14; j++) {
+      const rr = r0 + (r1 - r0) * (i + 0.5) / 14, a = a0 + (a1 - a0) * (j + 0.5) / 14;
+      const x = rr * Math.cos(a), y = rr * Math.sin(a);
+      if (inside(x, y)) { sx += x * rr; sy += y * rr; n += rr; }
+    }
+    if (!n) return;   // wedge lies entirely outside the shape
+    const hx = sx / n, hy = sy / n;
+    if (!inPiece(hx, hy)) return;
+    const sq = new Float32Array(K);
+    for (let k = 0; k < K; k++) {   // march out from the centroid to the first exit, then refine
+      const dx = COS[k], dy = -SIN[k];
+      let lo = 0, hi = 0;
+      while (hi < 0.5 && inPiece(hx + dx * (hi + 0.002), hy + dy * (hi + 0.002))) hi += 0.002;
+      lo = hi; hi += 0.002;
+      for (let q = 0; q < 16; q++) { const m = (lo + hi) / 2; inPiece(hx + dx * m, hy + dy * m) ? lo = m : hi = m; }
+      sq[k] = lo + 0.002;
+    }
+    const a = Math.atan2(hy, hx) / (Math.PI * 2);
+    cells.push({ hx, hy, sq, row: cellRows++,
+      out: 0.9 + (rMax - (r0 + r1) / 2) * 1.6 + 0.35 * (((a + ring * 0.13) % 1 + 1) % 1) });
+  };
+  const r0 = width * 1.1;
+  addPiece(0, r0, 0, Math.PI * 2, 0);   // centre disc
+  for (let ring = 0, ra = r0; ra < rMax - 1e-6; ring++, ra += width) {
+    const rb = Math.min(rMax, ra + width), n = Math.max(6, Math.round(Math.PI * (ra + rb) / width));
+    const step = Math.PI * 2 / n, off = (ring % 2) * step / 2 + ring * 0.37;
+    for (let i = 0; i < n; i++) addPiece(ra, rb, off + i * step, off + (i + 1) * step, ring);
+  }
+  return { name, cells, ...extra };
+}
+
+// Petals: overlapping teardrop petals on the golden-angle spiral, narrow end pointing in, round end
+// out, slightly swirled. Sites are denser toward the centre (radius ∝ t^0.75) and each petal is sized
+// from the local spacing so neighbours always overlap (no gaps). `z` puts inner petals on top, like a
+// rose; `layered` tells the renderer to show the petal rims and skip the solid-shape overlay.
+function petalShape(name, inside, n0, R0, extra) {
+  // Petals aren't clipped to the shape, so seed the spiral a little past it: the rim is then covered
+  // by a proper ring of outer petals (overhanging into a scalloped edge) instead of stretched ones.
+  const pw = 0.75, petals = [], EXT = 1.06, R = R0 * EXT, n = Math.round(n0 * EXT * EXT);
+  for (let i = 0; i < n; i++) {
+    const tt = (i + 0.5) / n, rr = R * Math.pow(tt, pw), a = i * GOLDEN;
+    const hx = rr * Math.cos(a), hy = rr * Math.sin(a);
+    if (!inside(hx / EXT, hy / EXT)) continue;
+    const spacing = Math.sqrt(2 * Math.PI * pw * R * R * Math.pow(tt, 2 * pw - 1) / n);
+    const L = Math.max(0.06, 2.0 * spacing), ax = a + 0.3;   // petal axis, swirled a little
+    petals.push({ hx, hy, rr, ux: Math.cos(ax), uy: Math.sin(ax), L, Wd: L * 0.78, L0: L });
+  }
+  const inPetal = (pt, x, y) => {   // teardrop: pointed inner end, round outer end
+    const dx = x - pt.hx, dy = y - pt.hy, sAx = (dx * pt.ux + dy * pt.uy) / (pt.L / 2), w = -dx * pt.uy + dy * pt.ux;
+    if (sAx < -1 || sAx > 1) return false;
+    return Math.abs(w) <= pt.Wd / 2 * Math.sqrt(1 - sAx * sAx) * Math.pow(0.25 + 0.75 * (sAx + 1) / 2, 0.8);
+  };
+  // Close every gap: sample the shape finely; wherever no petal covers a sample, grow the nearest
+  // petal (relative to its size) by a few percent. Repeat until the whole shape is covered.
+  const G = 240, samples = [];
+  for (let i = 0; i < G; i++) for (let j = 0; j < G; j++) {
+    const x = -0.5 + (i + 0.5) / G, y = -0.5 + (j + 0.5) / G;
+    if (inside(x, y)) samples.push(x, y);
+  }
+  for (let iter = 0; iter < 40; iter++) {
+    const grow = new Set();
+    for (let s = 0; s < samples.length; s += 2) {
+      const x = samples[s], y = samples[s + 1];
+      if (petals.some(pt => inPetal(pt, x, y))) continue;
+      let best = null, bd = Infinity;
+      for (const pt of petals) { const d = Math.hypot(x - pt.hx, y - pt.hy) / pt.L; if (d < bd) { bd = d; best = pt; } }
+      grow.add(best);
+    }
+    if (!grow.size) break;
+    for (const pt of grow) if (pt.L < pt.L0 * 1.4) { pt.L *= 1.05; pt.Wd *= 1.05; }   // capped: no giant petals
+  }
+  const cells = petals.map(pt => {
+    const { hx, hy } = pt, sq = new Float32Array(K);
+    const inPiece = (x, y) => inPetal(pt, x, y);   // not clipped to the shape: outer petals overhang into a scalloped edge
+    for (let k = 0; k < K; k++) {
+      const dx = COS[k], dy = -SIN[k];
+      let lo = 0, hi = 0;
+      while (hi < 0.45 && inPiece(hx + dx * (hi + 0.002), hy + dy * (hi + 0.002))) hi += 0.002;
+      lo = hi; hi += 0.002;
+      for (let q = 0; q < 16; q++) { const m = (lo + hi) / 2; inPiece(hx + dx * m, hy + dy * m) ? lo = m : hi = m; }
+      sq[k] = lo + 0.003;   // hair of extra overlap so antialiased edges never show a seam
+    }
+    return { hx, hy, sq, row: cellRows++, z: -pt.rr, out: 0.9 + clamp((R - pt.rr) / R, 0, 1) * 1.4 };
+  });
+  return { name, cells, layered: true, ...extra };
+}
+
+// Sticky notes: square notes on a loose, jittered grid, each tilted a little, about a third with a
+// folded-down corner, stacked in random order. Not clipped to the shape. Any spot left uncovered gets
+// one more note stuck over it. They peel off in random order, like being pulled off a wall.
+function rayOutline(pl, hx, hy) {   // outline radii of a convex polygon, seen from (hx, hy)
+  const sq = new Float32Array(K);
+  for (let k = 0; k < K; k++) {
+    const dx = COS[k], dy = -SIN[k];
+    let best = 0;
+    for (let i = 0; i < pl.length; i++) {
+      const [ax, ay] = pl[i], [bx, by] = pl[(i + 1) % pl.length];
+      const ex = bx - ax, ey = by - ay, den = dx * ey - dy * ex;
+      if (Math.abs(den) < 1e-12) continue;
+      const ox = ax - hx, oy = ay - hy, tr = (ox * ey - oy * ex) / den, u = (ox * dy - oy * dx) / den;
+      if (tr > 0 && u >= -1e-9 && u <= 1 + 1e-9) best = Math.max(best, tr);
+    }
+    sq[k] = best + 0.002;
+  }
+  return sq;
+}
+function inConvex(pl, x, y) {
+  let sign = 0;
+  for (let i = 0; i < pl.length; i++) {
+    const [ax, ay] = pl[i], [bx, by] = pl[(i + 1) % pl.length];
+    const c = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+    if (c !== 0) { if (sign === 0) sign = Math.sign(c); else if (Math.sign(c) !== sign) return false; }
+  }
+  return true;
+}
+function noteShape(name, inside, extra) {
+  let sd = 4242;
+  const r = () => (sd = (sd * 16807) % 2147483647) / 2147483647;
+  const size = 0.15, gap = 0.112, notes = [];
+  const makeNote = (cx, cy) => {
+    const h = size / 2, rot = (r() - 0.5) * 0.3, ear = r() < 0.35, e = size * 0.24;
+    const corners = ear ? [[-h, -h], [h, -h], [h, h - e], [h - e, h], [-h, h]] : [[-h, -h], [h, -h], [h, h], [-h, h]];
+    const c = Math.cos(rot), s2 = Math.sin(rot);
+    notes.push({ cx, cy, pl: corners.map(([x, y]) => [cx + x * c - y * s2, cy + x * s2 + y * c]), z: r(), order: r() });
+  };
+  for (let i = 0; i * gap < 1.1; i++) for (let j = 0; j * gap < 1.1; j++) {
+    const cx = -0.55 + (i + 0.5) * gap + (r() - 0.5) * 0.03, cy = -0.55 + (j + 0.5) * gap + (r() - 0.5) * 0.03;
+    if (inside(cx / 1.04, cy / 1.04)) makeNote(cx, cy);
+  }
+  // Fill any uncovered spot with one more note.
+  const G = 200, open = [];
+  for (let i = 0; i < G; i++) for (let j = 0; j < G; j++) {
+    const x = -0.5 + (i + 0.5) / G, y = -0.5 + (j + 0.5) / G;
+    if (inside(x, y) && !notes.some(n => inConvex(n.pl, x, y))) open.push([x, y]);
+  }
+  while (open.length) {
+    const [x, y] = open[0];
+    makeNote(x, y);
+    const nn = notes[notes.length - 1];
+    for (let i = open.length - 1; i >= 0; i--) if (inConvex(nn.pl, open[i][0], open[i][1])) open.splice(i, 1);
+  }
+  const cells = notes.map(n => ({ hx: n.cx, hy: n.cy, sq: rayOutline(n.pl, n.cx, n.cy), row: cellRows++, z: n.z, out: 0.9 + n.order * 1.35 }));
+  return { name, cells, layered: true, ...extra };
+}
+
+const circlePoly = Array.from({ length: 120 }, (_, i) => [0.5 * Math.cos(i / 120 * Math.PI * 2), 0.5 * Math.sin(i / 120 * Math.PI * 2)]);
+const roundedPoly = [];
+for (const [cx, cy, a0] of [[0.5 - RR, 0.5 - RR, 0], [-(0.5 - RR), 0.5 - RR, 0.5], [-(0.5 - RR), -(0.5 - RR), 1], [0.5 - RR, -(0.5 - RR), 1.5]])
+  for (let i = 0; i <= 10; i++) { const a = (a0 + i / 20) * Math.PI; roundedPoly.push([cx + RR * Math.cos(a), cy + RR * Math.sin(a)]); }
+
+// Every shape × tiling combination is built up front; switching tiling is then just a shape switch.
+// sel: 0 square, 1 circle, 2 QR, 3 text, 4 clock, 5 moon, 6 emoji · tiling: 0 grid, 1 Voronoi, 2 sunflower, 3 gradient, 4 shards, 5 rings, 6 petals, 7 notes · kind (solid overlay): 0 rounded square, 1 QR, 2 circle, 3 text, 4 moon
+const shapes = [
+  buildShape('Square', N, () => true, insideRounded, { kind: 0, sel: 0, tiling: 0 }),
+  voronoiShape('Square', insideRounded, 150, { kind: 0, sel: 0, tiling: 1 }),
+  buildShape('Circle', N, () => true, insideCircle, { kind: 2, sel: 1, tiling: 0 }),
+  voronoiShape('Circle', insideCircle, 130, { kind: 2, sel: 1, tiling: 1 }),
+  sunflowerShape('Square', insideRounded, 225, Math.SQRT1_2, { kind: 0, sel: 0, tiling: 2 }),
+  sunflowerShape('Circle', insideCircle, 140, 0.48, { kind: 2, sel: 1, tiling: 2 }),
+  voronoiShape('Square', insideRounded, 230, { kind: 0, sel: 0, tiling: 3 }, { density: gradientDensity(edgeSquare) }),
+  voronoiShape('Circle', insideCircle, 210, { kind: 2, sel: 1, tiling: 3 }, { density: gradientDensity(edgeCircle) }),
+  shardShape('Square', roundedPoly, insideRounded, { kind: 0, sel: 0, tiling: 4 }),
+  shardShape('Circle', circlePoly, insideCircle, { kind: 2, sel: 1, tiling: 4 }),
+  ringShape('Square', insideRounded, Math.SQRT1_2, 0.068, { kind: 0, sel: 0, tiling: 5 }),
+  ringShape('Circle', insideCircle, 0.5, 0.065, { kind: 2, sel: 1, tiling: 5 }),
+  petalShape('Square', insideRounded, 150, Math.SQRT1_2, { kind: 0, sel: 0, tiling: 6 }),
+  petalShape('Circle', insideCircle, 115, 0.5, { kind: 2, sel: 1, tiling: 6 }),
+  noteShape('Square', insideRounded, { kind: 0, sel: 0, tiling: 7 }),
+  noteShape('Circle', insideCircle, { kind: 2, sel: 1, tiling: 7 }),
+  buildShape('Moon', 20, () => true, insideMoon, { kind: 4, sel: 5, tiling: 0 }),
+  voronoiShape('Moon', insideMoon, 80, { kind: 4, sel: 5, tiling: 1 }),
+  sunflowerShape('Moon', insideMoon, 230, 0.48, { kind: 4, sel: 5, tiling: 2 }),
+  voronoiShape('Moon', insideMoon, 130, { kind: 4, sel: 5, tiling: 3 }, { density: gradientDensity(edgeMoon) }),
+  shardShape('Moon', circlePoly, insideMoon, { kind: 4, sel: 5, tiling: 4 }, { clip: true, impact: [-0.3, 0.17], fractures: 10 }),
+  ringShape('Moon', insideMoon, 0.5, 0.06, { kind: 4, sel: 5, tiling: 5 }),
+  petalShape('Moon', insideMoon, 150, 0.5, { kind: 4, sel: 5, tiling: 6 }),
+  noteShape('Moon', insideMoon, { kind: 4, sel: 5, tiling: 7 }),
+];
+if (window.qrcode) {
+  const qr = qrcode(0, 'M');
+  qr.addData(QR_TEXT); qr.make();
+  const n = qr.getModuleCount(), mods = new Uint8Array(n * n);
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) mods[r * n + c] = qr.isDark(r, c) ? 255 : 0;
+  shapes.push(buildShape('QR code', n, (i, j) => qr.isDark(j, i), () => true, { kind: 1, n, mods, sel: 2, tiling: 0 }));
+}
+const BF_ROW = 0;
+
+// ---- particles ----
+const COUNT = Math.max(320, ...shapes.map(s => s.cells.length));   // also the piece budget for text
+
+// ---- text shape ----
+// The text is drawn in a bold rounded font onto a canvas; its pixels become the shape. Grid pieces are
+// clipped to the letters' curves; Voronoi gives organic lettering. Pieces peel off left to right.
+const textCanvas = document.createElement('canvas');
+const textCtx = textCanvas.getContext('2d', { willReadFrequently: true });
+const TEXT_FONT = '800 400px "Arial Rounded MT Bold", "SF Pro Rounded", ui-rounded, system-ui, sans-serif';   // big, so tall text stays smooth
+// Colour emoji are bitmaps (160px on macOS) that get blown up blocky at bigger sizes, so an emoji is
+// drawn at that native size and then scaled up with smooth filtering: the outline comes out round.
+const EMOJI_FONT = '160px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif', EMOJI_UP = 2.5;
+const emojiCanvas = document.createElement('canvas'), emojiCtx = emojiCanvas.getContext('2d', { willReadFrequently: true });
+function textMask(str, font = TEXT_FONT) {
+  const emoji = font === EMOJI_FONT;
+  textCtx.font = font;
+  const tw = Math.ceil(textCtx.measureText(str).width * (emoji ? EMOJI_UP : 1)) + 150, th = 600;
+  textCanvas.width = tw; textCanvas.height = th;
+  if (emoji) {
+    emojiCanvas.width = Math.ceil(tw / EMOJI_UP); emojiCanvas.height = Math.ceil(th / EMOJI_UP);
+    emojiCtx.font = font; emojiCtx.textAlign = 'center'; emojiCtx.textBaseline = 'middle';
+    emojiCtx.fillText(str, emojiCanvas.width / 2, emojiCanvas.height / 2);
+    textCtx.imageSmoothingEnabled = true; textCtx.imageSmoothingQuality = 'high';
+    textCtx.drawImage(emojiCanvas, 0, 0, emojiCanvas.width * EMOJI_UP, emojiCanvas.height * EMOJI_UP);
+  } else {
+    textCtx.font = font; textCtx.textAlign = 'center'; textCtx.textBaseline = 'middle';
+    textCtx.fillStyle = '#fff'; textCtx.fillText(str, tw / 2, th / 2);
+  }
+  const img = textCtx.getImageData(0, 0, tw, th).data;
+  let x0 = tw, y0 = th, x1 = -1, y1 = -1;
+  for (let y = 0; y < th; y++) for (let x = 0; x < tw; x++) if (img[(y * tw + x) * 4 + 3] > 127) {
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  if (x1 < 0) return null;
+  x0 = Math.max(0, x0 - 3); y0 = Math.max(0, y0 - 3); x1 = Math.min(tw - 1, x1 + 3); y1 = Math.min(th - 1, y1 + 3);
+  const w = x1 - x0 + 1, h = y1 - y0 + 1, a = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) a[y * w + x] = img[((y + y0) * tw + x + x0) * 4 + 3];
+  return { w, h, a };
+}
+function textShapes(str, sel = 3, opts = {}) {
+  const name = opts.name || 'Text';
+  const mk = textMask(str, opts.font) || textMask('?');
+  const aspect = mk.w / mk.h;
+  let bw = Math.min(2.4, aspect * 0.95), bh = bw / aspect;
+  if (bh > 0.95) { bh = 0.95; bw = bh * aspect; }
+  // Inside test on the mask, bilinearly interpolated (texel centres, as the GPU samples it): the
+  // boundary is the smooth 50% contour of the antialiased glyph, not a staircase of whole pixels,
+  // so the pieces' traced edges come out smooth.
+  const A = mk.a, MW = mk.w, MH = mk.h;
+  const at = (i, j) => (i < 0 || j < 0 || i >= MW || j >= MH) ? 0 : A[j * MW + i];
+  const inside = (x, y) => {
+    const u = (x / bw + 0.5) * MW - 0.5, v = (y / bh + 0.5) * MH - 0.5;
+    if (u < -1 || v < -1 || u > MW || v > MH) return false;
+    const i = Math.floor(u), j = Math.floor(v), fu = u - i, fv = v - j;
+    const top = at(i, j) + (at(i + 1, j) - at(i, j)) * fu, bot = at(i, j + 1) + (at(i + 1, j + 1) - at(i, j + 1)) * fu;
+    return top + (bot - top) * fv > 127.5;
+  };
+  let hits = 0;
+  for (let i = 0; i < 120; i++) for (let j = 0; j < 60; j++) if (inside((i / 120 - 0.5) * bw, (j / 60 - 0.5) * bh)) hits++;
+  const area = hits / 7200 * bw * bh;
+  // Text peels off left to right; an emoji (opts.edges) from its outline inward, like the other shapes.
+  const out = opts.edges ? null : (hx) => 0.9 + (hx / bw + 0.5) * 1.25;
+  const squares = c => {   // the grid squares that touch the letters
+    const cols = Math.ceil(bw / c), rows = Math.ceil(bh / c), sq = [];
+    for (let i = 0; i < cols; i++) for (let j = 0; j < rows; j++) {
+      const hx = (i + 0.5 - cols / 2) * c, hy = (j + 0.5 - rows / 2) * c;
+      let hit = false;
+      for (let a = 0; a < 7 && !hit; a++) for (let b = 0; b < 7 && !hit; b++) hit = inside(hx + (a / 6 - 0.5) * c, hy + (b / 6 - 0.5) * c);   // as in clipCell
+      if (hit) sq.push([hx, hy]);
+    }
+    return sq;
+  };
+  // Pick the cell size first (cheap: just count the squares), then clip only that grid's cells.
+  let c = Math.sqrt(area / (COUNT * 0.9)), sqs = squares(c);
+  for (let tries = 0; sqs.length > COUNT && tries < 30; tries++) sqs = squares(c *= 1.05);
+  const cells = [];
+  for (const [hx, hy] of sqs) {
+    const cl = clipCell(hx, hy, c, inside);
+    if (cl) cells.push(out ? { ...cl, out: out(cl.hx) } : cl);
+  }
+  cells.forEach(cl => cl.row = cellRows++);
+  const maskTex = texture(mk.w, mk.h, { internal: gl.R8, format: gl.RED, filter: gl.LINEAR, data: mk.a });
+  const extra = { kind: 3, sel, box: [bw, bh], maskTex, text: str, dynamic: true };
+  return [
+    { name, cells, ...extra, tiling: 0 },
+    voronoiShape(name, inside, Math.round(Math.min(COUNT * 0.85, cells.length * 0.8)), { ...extra, tiling: 1 },
+                 { box: [bw, bh], out: out || undefined }),
+  ];
+}
+let currentText = (params.get('text') || 'HELLO').slice(0, 24);
+let textIdx = [shapes.length, shapes.length + 1];
+shapes.push(...textShapes(currentText));
+
+// ---- clock shape: the current time (h:mm, local format, no AM/PM) ----
+function clockString() {
+  return new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).replace(/\s?[AP]\.?M\.?$/i, '');
+}
+let clockText = clockString();
+let clockIdx = [shapes.length, shapes.length + 1];
+shapes.push(...textShapes(clockText, 4));
+
+// ---- emoji shape: an emoji's silhouette; every loop the swarm comes back as the next emoji ----
+// Picked for outlines that read well as a solid black shape (faces would all be plain circles).
+const EMOJIS = ['🦋', '🚀', '🐳', '👻', '🍄', '🐢', '🌵', '🐙', '🦄', '🎸', '✈️', '⚓', '🔥', '🦖', '🐘', '🎈', '☂️', '🍌', '🐇', '🦒', '⭐', '❤️'];
+const emojiShapes = e => textShapes(e, 6, { name: 'Emoji', font: EMOJI_FONT, edges: true });
+let emojiI = EMOJIS.indexOf(params.get('emoji'));
+if (emojiI < 0) emojiI = Math.floor(Math.random() * EMOJIS.length);   // random start unless ?emoji= picks one
+let emojiIdx = [shapes.length, shapes.length + 1];
+shapes.push(...emojiShapes(EMOJIS[emojiI]));
+
+const P = [];
+for (let i = 0; i < COUNT; i++) P.push({
+  cell: [],
+  jit: (rnd() - 0.5) * 1.4,
+  R: 0.45 + rnd() * 0.75,
+  curl: (rnd() < 0.5 ? -1 : 1) * (0.2 + rnd() * 0.4),
+  outJit: rnd() * 0.45,
+  back: 6.7 + rnd() * 1.3,
+  f1: 0.35 + rnd() * 0.4, f2: 0.5 + rnd() * 0.6, p1: rnd() * 6.3, p2: rnd() * 6.3,
+  flapF: 11 + rnd() * 6, flapP: rnd() * 6.3,
+  size: 0.85 + rnd() * 0.35,
+  heading: 0,
+  zf: 0.12 + 0.88 * Math.random() ** 2,   // how high this one flies (depth of field): mostly low, a few high
+  q: [0, 0, 0, 1],   // eyeball orientation (quaternion x, y, z, w)
+  _x: 0, _y: 0, _m: 0, _rx: null, _ry: null,
+});
+function assignCells(si) {   // which cell each creature lands in, for shape si
+  const s = shapes[si];
+  const order = P.map((_, i) => i < s.cells.length ? i : Math.floor(rnd() * s.cells.length));
+  for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; }
+  P.forEach((p, i) => p.cell[si] = s.cells[order[i]]);
+}
+shapes.forEach((_, si) => assignCells(si));
+// New text: build its shapes, give every creature a landing cell, refresh the outlines on the GPU, and
+// fly over to it (the old text's shapes stay around in case the swarm is still landing on them).
+let clockCheck = 0;
+function updateClock() {
+  if (performance.now() - clockCheck < 1000) return;
+  clockCheck = performance.now();
+  const now = clockString();
+  if (now === clockText) return;
+  clockText = now;
+  const base = shapes.length;
+  shapes.push(...textShapes(now, 4));
+  assignCells(base); assignCells(base + 1);
+  clockIdx = [base, base + 1];
+  if (shapes[target].sel === 4) setTarget(shapeIndex(4, tiling));   // the clock "ticks": fly out and reform
+  uploadRadii();
+  updateHint();
+}
+let loopN = 0, emojiLoop = -1;   // loop counter; the loop in which the emoji last changed
+// Building an emoji's pieces takes ~80 ms, so the next one is built ahead of time while the current one
+// sits assembled and still (a dropped frame doesn't show then), and only swapped in mid-flight.
+let emojiNext = null;
+function prepareEmoji() {
+  const i = (emojiI + 1 + Math.floor(Math.random() * (EMOJIS.length - 1))) % EMOJIS.length;   // random, never the same one twice in a row
+  emojiNext = { i, shapes: emojiShapes(EMOJIS[i]) };
+}
+prepareEmoji();   // the first one during page load
+function nextEmoji() {
+  if (!emojiNext) prepareEmoji();
+  emojiI = emojiNext.i;
+  const base = shapes.length;
+  shapes.push(...emojiNext.shapes);
+  emojiNext = null;
+  assignCells(base); assignCells(base + 1);
+  emojiIdx = [base, base + 1];
+  setTarget(shapeIndex(6, tiling));
+  uploadRadii();
+}
+function setText(str) {
+  str = str.trim().slice(0, 24) || 'HELLO';
+  if (str === currentText) return;
+  currentText = str;
+  const base = shapes.length;
+  shapes.push(...textShapes(str));
+  assignCells(base); assignCells(base + 1);
+  textIdx = [base, base + 1];
+  if (shapes[target].sel === 3) setTarget(shapeIndex(3, tiling));
+  uploadRadii();
+  updateHint();
+}
+
+// ---- timeline ----
+let from = 0, to = 0, target = 0;
+const SWAP_START = 4.5, SWAP_END = 6.6, LAUNCH = 0.6;
+function away(p, t) {
+  const h = p.cell[from];
+  const out = h.out !== undefined ? h.out + p.outJit * 0.3                 // tiling's own order (sunflower spiral)
+                                  : 0.9 + (0.71 - Math.hypot(h.hx, h.hy)) * 1.1 + p.outJit;   // edges first
+  return ease(clamp((t - out) / 2.2)) - ease(clamp((t - p.back) / 2.6));
+}
+function position(p, t, a) {
+  const A0 = p.cell[from], B0 = p.cell[to], b = smooth(SWAP_START, SWAP_END, t);
+  const hx = lerp(A0.hx, B0.hx, b), hy = lerp(A0.hy, B0.hy, b);
+  const M = Math.min(W, H) * zoom;
+  const ang = Math.atan2(A0.hy, A0.hx) + p.jit;
+  const ox = Math.cos(ang) * p.R * M * 0.48, oy = Math.sin(ang) * p.R * M * 0.48;
+  const arc = Math.sin(a * Math.PI) * p.curl;
+  const A = M * 0.09;
+  const dx = Math.sin(t * p.f1 + p.p1) * A + Math.sin(t * p.f2 * 1.7 + p.p2) * A * 0.5;
+  const dy = Math.cos(t * p.f2 + p.p2) * A + Math.sin(t * p.f1 * 1.3 + p.p1) * A * 0.5;
+  let x = CX + hx * S + a * (ox + dx) - arc * oy, y = CY + hy * S + a * (oy + dy) + arc * ox;
+  if (flowW > 0) {
+    // Flowing (manta rays): the outward reach slowly swings around (long banking circles), the
+    // wander is slower and wider, and the arcs are bigger. Everything still scales with `a`, so
+    // landing is exact. Blended by flowW so switching creature changes the motion smoothly.
+    const phi = 0.8 * Math.sin(t * 0.23 + p.p1) + p.curl * 1.5 * a;
+    const rx = ox * Math.cos(phi) - oy * Math.sin(phi), ry = ox * Math.sin(phi) + oy * Math.cos(phi);
+    const Ag = M * 0.15;
+    const fx2 = Math.sin(t * p.f1 * 0.35 + p.p1) * Ag + Math.sin(t * p.f2 * 0.5 + p.p2) * Ag * 0.3;
+    const fy2 = Math.cos(t * p.f2 * 0.35 + p.p2) * Ag * 0.8 + Math.sin(t * p.f1 * 0.45 + p.p1) * Ag * 0.3;
+    const arc2 = Math.sin(a * Math.PI) * p.curl * 1.6;
+    const x2 = CX + hx * S + a * (rx + fx2) - arc2 * ry, y2 = CY + hy * S + a * (ry + fy2) + arc2 * rx;
+    x = lerp(x, x2, flowW); y = lerp(y, y2, flowW);
+  }
+  return [x, y];
+}
+// How much of the "flowing" movement style to use (1 while showing manta rays).
+let flowW = 0;
+const MANTA_I = () => CREATURES.findIndex(([id]) => id === 'manta');
+function steer(p, t, dt) {
+  const [x, y] = position(p, t, away(p, t));
+  const [x2, y2] = position(p, t + 0.03, away(p, t + 0.03));
+  const vx = x2 - x, vy = y2 - y;
+  // Flowing creatures turn more gradually, so they bank into their curves.
+  if (vx * vx + vy * vy > 0.01) p.heading += wrap(Math.atan2(vx, -vy) - p.heading) * Math.min(1, dt * lerp(7, 2.2, flowW));
+}
+
+// =====================================================================================
+// GL plumbing
+// =====================================================================================
+const HDR = '#version 300 es\nprecision highp float;\nprecision highp int;\n';
+function program(vs, fs) {
+  const pr = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, HDR + src); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh) + '\n' + src);
+    gl.attachShader(pr, sh);
+  }
+  gl.linkProgram(pr);
+  if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
+  const cache = {};
+  return { pr, u: n => cache[n] ??= gl.getUniformLocation(pr, n) };
+}
+function texture(w, h, { internal = gl.RGBA8, format = gl.RGBA, type = gl.UNSIGNED_BYTE, filter = gl.LINEAR, data = null } = {}) {
+  const tx = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tx);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);   // here, not just once below: text/emoji masks are made before that line runs
+  gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, type, data);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return tx;
+}
+function target2D(w, h, fmt) {   // texture + framebuffer (fmt: optional {internal, format, type})
+  const tex = texture(w, h, fmt), fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  return { tex, fbo, w, h };
+}
+const freeTarget = t => { if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); } };
+// Fluid simulation needs half-float render targets.
+const FLOAT_OK = !!gl.getExtension('EXT_color_buffer_float');
+const HALF = { internal: gl.RGBA16F, format: gl.RGBA, type: gl.HALF_FLOAT };
+const bindTex = (unit, tx) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tx); };
+function buffer(data, usage = gl.STATIC_DRAW) {
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, usage); return b;
+}
+function attr(buf, loc, size, stride = 0, offset = 0, divisor = 0) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
+  gl.vertexAttribDivisor(loc, divisor);
+}
+gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+
+// ---- static data on the GPU ----
+// Outline radii: one row per cell, then one row per creature outline.
+let radiiTex = null;
+function uploadRadii() {   // (re)built whenever new cells are added (e.g. new text, a new minute)
+  // Old texts/times that nothing is showing or landing on are dropped, and rows are renumbered,
+  // so the texture doesn't grow forever.
+  const keep = new Set([...textIdx, ...clockIdx, ...emojiIdx, from, to, target]);
+  let row = CREATURES.length;
+  const masksInUse = new Set([...keep].map(si => shapes[si] && shapes[si].maskTex).filter(Boolean));
+  shapes.forEach((sh, si) => {
+    if (sh.dynamic && !keep.has(si)) {
+      if (sh.cells.length) {
+        sh.cells = []; P.forEach(p => p.cell[si] = undefined);
+        // A text's Grid and Voronoi versions share one mask: delete it only when neither is in use.
+        if (sh.maskTex && !masksInUse.has(sh.maskTex)) gl.deleteTexture(sh.maskTex);
+        sh.maskTex = null;
+      }
+      return;
+    }
+    sh.cells.forEach(c => c.row = row++);
+  });
+  cellRows = row;
+  const data = new Float32Array(cellRows * K);
+  CREATURES.forEach(([, , outline], i) => data.set(outline, (BF_ROW + i) * K));
+  for (const s of shapes) for (const c of s.cells) data.set(c.sq, c.row * K);
+  if (radiiTex) gl.deleteTexture(radiiTex);
+  radiiTex = texture(K, cellRows, { internal: gl.R32F, format: gl.RED, type: gl.FLOAT, filter: gl.NEAREST, data });
+}
+uploadRadii();
+const qrShape = shapes.find(s => s.kind === 1);
+const qrTex = qrShape ? texture(qrShape.n, qrShape.n, { internal: gl.R8, format: gl.RED, filter: gl.NEAREST, data: qrShape.mods }) : null;
+
+const quadBuf = buffer(new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]));
+const quadVAO = gl.createVertexArray(); gl.bindVertexArray(quadVAO); attr(quadBuf, 0, 2);
+
+// Butterfly fan: center (-1) + two rim points per triangle.
+// Each piece is a fan of K triangles; its centre vertex is tagged with its triangle (−(k+1)). Every
+// piece first has a second "shadow" copy of the fan (values offset by ±SHADOW_TAG), drawn just before
+// the piece itself in the same instance, so a piece's shadow falls on the pieces beneath it but under
+// the ones above. The shadow copy collapses to nothing unless shadows are on.
+const SHADOW_TAG = 10000;
+const fan = new Float32Array(K * 6);
+for (let k = 0; k < K; k++) {
+  fan.set([-(k + 1) - SHADOW_TAG, k + SHADOW_TAG, k + 1 + SHADOW_TAG], k * 3);
+  fan.set([-(k + 1), k, k + 1], (K + k) * 3);
+}
+const fanBuf = buffer(fan);
+
+// Per-creature instance data (13 floats): pos.xy, rot, morph, flapX, size, cellA, cellB, sheen, sheenAlpha,
+// airborne, flap phase, seed, orientation quaternion (4)
+const INST = 22;   // + home position (2), so painted-on textures line up with the assembled shape; + depth; + velocity (2)
+const inst = new Float32Array(COUNT * INST);
+const instBuf = buffer(inst.byteLength, gl.DYNAMIC_DRAW);
+function instAttrs() {
+  const st = INST * 4;
+  attr(instBuf, 1, 2, st, 0, 1);  attr(instBuf, 2, 1, st, 8, 1);  attr(instBuf, 3, 1, st, 12, 1);
+  attr(instBuf, 4, 1, st, 16, 1); attr(instBuf, 5, 1, st, 20, 1); attr(instBuf, 6, 2, st, 24, 1);
+  attr(instBuf, 7, 1, st, 32, 1); attr(instBuf, 8, 1, st, 36, 1); attr(instBuf, 9, 1, st, 40, 1);
+  attr(instBuf, 10, 1, st, 44, 1); attr(instBuf, 11, 1, st, 48, 1); attr(instBuf, 12, 4, st, 52, 1); attr(instBuf, 13, 2, st, 68, 1); attr(instBuf, 14, 1, st, 76, 1); attr(instBuf, 15, 2, st, 80, 1);
+}
+const bflyVAO = gl.createVertexArray(); gl.bindVertexArray(bflyVAO); attr(fanBuf, 0, 1); instAttrs();
+const bodyVAO = gl.createVertexArray(); gl.bindVertexArray(bodyVAO); attr(quadBuf, 0, 2); instAttrs();
+gl.bindVertexArray(null);
+
+// =====================================================================================
+// Shaders
+// =====================================================================================
+const NOISE = `
+  float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+  float noise(vec2 p) {
+    vec2 i = floor(p), f = fract(p), u = f * f * (3. - 2. * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
+  }
+  float fbm(vec2 p) { return noise(p) * 0.65 + noise(p * 2.1 + 5.2) * 0.35; }`;
+// CSS px (y down) → clip space
+const CLIP = `uniform vec2 u_res; vec4 clip(vec2 q) { return vec4(q.x / u_res.x * 2. - 1., 1. - q.y / u_res.y * 2., 0., 1.); }`;
+// Iridescent texture: thin-film colour, and one slow sweep across the whole shape.
+const SHEEN = `
+  uniform float u_bgTime, u_S; uniform vec2 u_center;
+  vec3 film(float ph, float amt) { return (0.5 + 0.5 * cos(6.2831853 * (ph + vec3(0., 0.33, 0.66)))) * 0.65 * amt + 0.067 * (1. - amt); }
+  vec3 shapeSheen(vec2 w) {
+    float an = u_bgTime * 0.12;
+    float g = clamp(dot(w - u_center, vec2(cos(an), sin(an))) / (u_S * 0.75) * 0.5 + 0.5, 0., 1.);
+    return film(u_bgTime * 0.03 + g * 0.85, 0.55);
+  }`;
+// Galaxy texture: a window into deep space, fixed to the screen (pieces are cut-outs revealing it).
+// Domain-warped nebula clouds in magenta and blue, dark dust lanes, a warm core, and three layers of
+// twinkling stars. Uses its own noise names so it can sit next to other shader code.
+const GALAXY = `
+  uniform float u_galaxy;
+  float gh(vec2 p) { return fract(sin(dot(p, vec2(41.3, 289.1))) * 43758.5453); }
+  float gn(vec2 p) {
+    vec2 i = floor(p), f = fract(p), u = f * f * (3. - 2. * f);
+    return mix(mix(gh(i), gh(i + vec2(1, 0)), u.x), mix(gh(i + vec2(0, 1)), gh(i + vec2(1, 1)), u.x), u.y);
+  }
+  float gfbm(vec2 p) { float v = 0., a = 0.5; for (int i = 0; i < 5; i++) { v += a * gn(p); p = p * 2.03 + vec2(1.7, 9.2); a *= 0.5; } return v; }
+  float stars(vec2 px, float cell, float dens, float tw) {
+    vec2 c = floor(px / cell), f = px / cell - c;
+    float h = gh(c);
+    if (h > dens) return 0.;
+    vec2 sp = vec2(gh(c + 3.1), gh(c + 7.7)) * 0.8 + 0.1;
+    float size = 0.5 + gh(c + 11.) * 1.3;
+    float b = smoothstep(size, 0., length(f - sp) * cell);
+    float twinkle = 0.55 + 0.45 * sin(u_bgTime * (1.5 + gh(c + 5.) * 3.) + h * 40.);
+    return b * mix(1., twinkle, tw) * (0.5 + gh(c + 13.) * 0.8);
+  }
+  vec3 galaxy(vec2 w) {
+    vec2 p = (w - u_center) / u_S;
+    float t = u_bgTime * 0.015;
+    vec2 q = p * 1.3;
+    float warp = gfbm(q * 1.5 + vec2(t, -t));
+    float n1 = gfbm(q + warp * 1.2 + vec2(-t * 0.5, t * 0.3));
+    float n2 = gfbm(q * 2.3 - warp + 4.);
+    vec3 col = mix(vec3(0.05, 0.03, 0.12), vec3(0.025, 0.018, 0.07), smoothstep(0., 2.5, length(p)));
+    float n3 = gfbm(q * 0.9 - warp * 0.8 + vec2(7.3, -2.1) + t);
+    col += vec3(0.75, 0.15, 0.6) * smoothstep(0.33, 0.68, n1) * 1.2;                    // magenta nebula
+    col += vec3(0.1, 0.35, 0.75) * pow(n2, 4.) * 1.8;                                   // blue nebula
+    col += vec3(0.95, 0.35, 0.45) * smoothstep(0.45, 0.75, n3) * 0.55;                    // pink / rose wisps
+    col += vec3(1., 0.65, 0.35) * pow(max(0., 1. - length(p - vec2(0.12, -0.08)) * 1.7), 3.) * 0.3;   // warm core
+    col *= 0.68 + 0.32 * smoothstep(0.25, 0.6, gfbm(q * 3. + warp));                    // dust lanes
+    float s = stars(w, 9., 0.35, 1.) * 0.6 + stars(w + 300., 23., 0.5, 1.) + stars(w + 700., 61., 0.6, 0.5) * 1.4;
+    return col + s * vec3(0.9, 0.95, 1.);
+  }`;
+// Paper texture: black construction paper with soft mottling, fine grain and pale fibres. Sampled in
+// "home" coordinates (where each bit of a piece sits in the assembled shape), so it travels with the
+// piece and lines up seamlessly with the solid shape. Flying pieces get a torn, paler paper edge.
+const PAPER = `
+  uniform float u_paperTex, u_zoom;
+  vec2 zq(vec2 p) { return (p - u_center) / u_zoom; }   // screen px → unzoomed px, so paper grain zooms too
+  vec3 paperCol(vec2 q) {
+    float mott = gfbm(q / 60.) - 0.5, grain = gn(q * 0.9) - 0.5, fib = 0.;
+    for (int i = 0; i < 3; i++) {
+      float a = float(i) * 1.9 + 0.4;
+      vec2 r = mat2(cos(a), -sin(a), sin(a), cos(a)) * q;
+      fib += smoothstep(0.93, 1., gn(vec2(r.x * 0.08, r.y * 1.2) + float(i) * 17.));
+    }
+    return vec3(0.115, 0.108, 0.1) * (1. + mott * 0.35 + grain * 0.14) + vec3(0.07, 0.065, 0.06) * fib;
+  }
+  // The assembled shape torn from the sheet: its outline is pulled inward by a wandering amount, and a
+  // pale fringe of paper core runs just inside it. u_pKind: 0 rounded square, 2 circle, 4 moon, -1 = none.
+  uniform int u_pKind; uniform float u_pRR;
+  float moonSD(vec2 d, float S) {   // crescent: disc minus an offset disc (same numbers as the JS moonSD)
+    return max(length(d) - S * 0.5, ${MOON_BR} * S - length(d - vec2(${MOON_BX}, ${MOON_BY}) * S));
+  }
+  float shapeSD(vec2 p) {
+    vec2 d = p - u_center;
+    if (u_pKind == 2) return length(d) - u_S * 0.5;
+    if (u_pKind == 4) return moonSD(d, u_S);
+    vec2 q = abs(d) - vec2(u_S * 0.5 - u_pRR);
+    return length(max(q, 0.)) + min(max(q.x, q.y), 0.) - u_pRR;
+  }
+  float raggedSD(vec2 p) { vec2 z = zq(p); return shapeSD(p) + u_zoom * (1.2 + gn(z * 0.35) * 2.4 + gn(z * 1.4) * 0.9); }
+  float tornFringe(vec2 p) {
+    float w = u_zoom * (3. + gn(zq(p) * 0.5 + 3.) * 3.5);
+    return smoothstep(-w - 0.6, -w + 0.6, raggedSD(p));
+  }
+  const vec3 PAPER_CORE = vec3(0.9, 0.87, 0.8);`;
+const INST_IN = `
+  layout(location=1) in vec2 i_pos; layout(location=2) in float i_rot; layout(location=3) in float i_m;
+  layout(location=4) in float i_fx; layout(location=5) in float i_bs; layout(location=6) in vec2 i_cells;
+  layout(location=7) in float i_sheen; layout(location=8) in float i_irA; layout(location=9) in float i_air;
+  layout(location=10) in float i_phase; layout(location=11) in float i_seed; layout(location=12) in vec4 i_quat; layout(location=13) in vec2 i_home; layout(location=14) in float i_depth; layout(location=15) in vec2 i_vel;
+  uniform float u_mirror, u_horizon, u_onlyAir, u_split;
+  // Depth-of-field layers: 1 = only creatures lifted off the page, 2 = only what's on the page.
+  bool splitOut() { return (u_split > 0.5 && u_split < 1.5 && i_depth <= 0.02) || (u_split > 1.5 && i_depth > 0.02); }`;
+
+const VS_QUAD = `layout(location=0) in vec2 p; out vec2 uv; void main() { uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0., 1.); }`;
+
+// --- butterflies (and shape pieces) ---
+const bflyProg = program(`
+  layout(location=0) in float a_k;
+  ${INST_IN}
+  ${CLIP}
+  uniform sampler2D u_radii; uniform int u_bfRow, u_cA, u_cB; uniform float u_b, u_S, u_cMix, u_t, u_shadow, u_layered;
+  out vec2 v_world, v_tex; out float v_u, v_edge, v_d, v_crack; flat out float v_sheen, v_irA, v_mm, v_sh, v_depth; flat out vec2 v_vel;
+  // One creature's outline point (xy) with its motion, plus its span coordinate (z) for the sheen.
+  vec3 creature(int c, int k, float th, float sq) {
+    float bf = texelFetch(u_radii, ivec2(k, u_bfRow + c), 0).r;
+    float r = (sq * (1. - i_m) + bf * i_bs * i_m) * u_S, L = i_bs * u_S;
+    vec2 lp = vec2(r * cos(th), -r * sin(th));
+    float span = lp.x / max(L, 1e-3);
+    if (c == 0) lp.x *= i_fx;                                  // butterfly: quick flutter
+    else if (c == 1) {                                         // bird: flaps in bursts, glides between
+      float glide = smoothstep(-0.3, 0.5, sin(u_t * 0.7 + i_seed * 3.));
+      float flap = 0.35 + 0.65 * (0.5 + 0.5 * cos(i_phase * 0.55));
+      lp.x *= 1. - i_m * glide * (1. - flap);
+    } else if (c == 3) {                                       // manta: slow beats rippling out to the tips
+      float sp = abs(span), beat = i_phase * 0.2;
+      lp.x *= 1. - i_m * 0.3 * (0.5 + 0.5 * cos(beat - sp * 1.4));
+      lp.y += sin(beat - sp * 2.2) * 0.24 * L * sp * sp * i_m;   // a wave travelling out along each wing
+    } else if (c == 2) {                                       // fish: tail swishes, more toward the back
+      float behind = max(0., lp.y) / max(L, 1e-3);
+      lp.x += (sin(i_phase * 0.45 - behind * 1.5) * 0.2 * behind * behind + sin(i_phase * 0.45) * 0.03) * L * i_m;
+    }
+    return vec3(lp, span);
+  }
+  void main() {
+    bool shadowV = abs(a_k) >= ${SHADOW_TAG / 2}.;
+    float ak = shadowV ? (a_k > 0. ? a_k - ${SHADOW_TAG}. : a_k + ${SHADOW_TAG}.) : a_k;
+    // Shadows only for landed pieces of overlapping paper tilings.
+    v_sh = shadowV ? 1. - smoothstep(0., 0.25, i_m) : 0.;
+    if (shadowV && (u_shadow < 0.5 || v_sh <= 0.)) { gl_Position = vec4(2., 2., 2., 1.); return; }
+    vec3 cp = vec3(0.);
+    // v_d: distance (px) to the piece's outline along its ray, 0 on the outline (for crack lines);
+    // v_crack: 1 where the outline is a crack, 0 where it's the shape's border (negative radius).
+    if (ak >= 0.) {
+      int k = int(ak + 0.5) % ${K};
+      float th = float(k) / ${K}. * 6.2831853;
+      float sa = texelFetch(u_radii, ivec2(k, int(i_cells.x + 0.5)), 0).r;
+      float sb = texelFetch(u_radii, ivec2(k, int(i_cells.y + 0.5)), 0).r;
+      float sq = mix(abs(sa), abs(sb), u_b);
+      cp = mix(creature(u_cA, k, th, sq), creature(u_cB, k, th, sq), u_cMix);
+      v_d = 0.; v_crack = mix(sa, sb, u_b) > 0. ? 1. : 0.;
+    } else {
+      int k = int(-ak - 0.5);
+      float r0 = abs(mix(texelFetch(u_radii, ivec2(k, int(i_cells.x + 0.5)), 0).r, texelFetch(u_radii, ivec2(k, int(i_cells.y + 0.5)), 0).r, u_b));
+      int k1 = (k + 1) % ${K};
+      float r1 = abs(mix(texelFetch(u_radii, ivec2(k1, int(i_cells.x + 0.5)), 0).r, texelFetch(u_radii, ivec2(k1, int(i_cells.y + 0.5)), 0).r, u_b));
+      v_d = (r0 + r1) * 0.5 * u_S; v_crack = 1.;
+    }
+    vec2 lp = cp.xy;
+    if (shadowV) lp *= 1.06;   // shadow: a little larger, softened at its edge in the fragment shader
+    float c = cos(i_rot), s = sin(i_rot);
+    vec2 w = i_pos + vec2(lp.x * c - lp.y * s, lp.x * s + lp.y * c);
+    if (shadowV) w += vec2(2.5, 3.5);   // light from the upper left
+    if (u_mirror > 0.5) w.y = 2. * u_horizon - w.y;
+    v_world = w;
+    // Painted-on texture coordinates (equal to world position once landed). Overlapping pieces are
+    // separate sheets, so each gets its own patch of texture.
+    v_tex = i_home + lp + (u_layered > 0.5 ? vec2(i_seed * 137.1, i_seed * 91.7) : vec2(0.));
+    v_u = cp.z;   // -1..1 across the wingspan
+    v_sheen = i_sheen; v_irA = i_irA; v_mm = i_m; v_depth = i_depth; v_vel = i_vel;
+    v_edge = ak >= 0. ? 1. : 0.;   // 0 at the piece's centre → 1 on its outline
+    gl_Position = clip(w);
+    if ((u_onlyAir > 0.5 && i_air < 0.5) || splitOut()) gl_Position = vec4(2., 2., 2., 1.);
+  }`, `
+  ${SHEEN}
+  ${GALAXY}
+  ${PAPER}
+  in vec2 v_world, v_tex; in float v_u, v_edge, v_d, v_crack; flat in float v_sheen, v_irA, v_mm, v_sh, v_depth; flat in vec2 v_vel;
+  uniform int u_mode; uniform vec4 u_color; uniform float u_irid, u_mirror, u_horizon, u_layered, u_cracks, u_dpr, u_white;
+  out vec4 o;
+  void main() {
+    if (u_mirror > 0.5 && v_world.y < u_horizon) discard;
+    if (v_sh > 0.) { o = vec4(0., 0., 0., 0.38 * v_sh * (1. - smoothstep(0.6, 1., v_edge))); return; }   // soft drop shadow
+    if (u_mode == 1) { o = u_color; return; }
+    if (u_mode == 2) { o = vec4(v_depth, 0., 0., 1.); return; }   // depth-of-field blur map
+    if (u_mode == 3) { o = vec4(clamp(v_vel / 1200. + 0.5, 0., 1.), 0., 1.); return; }   // motion-blur velocity map
+    if (u_mode == 4) { o = vec4(1.); return; }   // glow mask
+    vec3 col = vec3(0.067);
+    if (u_white > 0.5) {   // Glow without Galaxy: shape and creatures are white and glow (via the glow mask)
+      col = vec3(0.97, 0.96, 0.93);
+    } else {
+    if (u_irid > 0.5) {
+      // Wing sheen: dark at the body, colour toward the tips; fades in over the shape's sweep.
+      float a = abs(v_u);
+      vec3 wing = a < 0.44 ? mix(vec3(0.067), film(v_sheen, 0.7), a / 0.44)
+                           : mix(film(v_sheen, 0.7), film(v_sheen + 0.25, 0.7), clamp((a - 0.44) / 0.56, 0., 1.));
+      col = mix(shapeSheen(v_world), wing, v_irA);
+    }
+    if (u_galaxy > 0.5) col = galaxy(v_world);
+    if (u_paperTex > 0.5) {
+      col = paperCol(zq(v_tex));
+      if (u_pKind >= 0) {   // landed pieces along the border carry the shape's torn edge
+        float landed = 1. - smoothstep(0., 0.3, v_mm);
+        if (landed > 0.5 && raggedSD(v_tex) > 0.) discard;
+        col = mix(col, PAPER_CORE, tornFringe(v_tex) * landed * 0.92);
+      }
+      // Torn edge on flying pieces: a ragged band of paler paper core along the outline.
+      // Crisp but ragged: the band's inner boundary wanders at two scales, like torn fibres.
+      float th = 0.86 - (gn(zq(v_tex) * 0.6) - 0.5) * 0.18 - (gn(zq(v_tex) * 2.1) - 0.5) * 0.07;
+      // Overlapping tilings (each piece its own sheet): torn edges always. Edge-to-edge tilings: only
+      // while flying, so the assembled shape reads as one clean sheet.
+      float tear = smoothstep(th, th + 0.025, v_edge) * (u_layered > 0.5 ? 1. : smoothstep(0.05, 0.4, v_mm));
+      col = mix(col, PAPER_CORE, tear * 0.92);
+    }
+    // Overlapping tilings: a light rim on each landed piece (and a slightly darker heart) so the
+    // layers read even in plain black.
+    if (u_layered > 0.5) {
+      float k = 1. - v_mm;
+      if (u_paperTex > 0.5) {
+        // Paper sheets: just a thin, crisp cut edge catching the light (the drop shadow does the rest).
+        col += vec3(0.13, 0.125, 0.115) * smoothstep(1.5, 0.4, v_d * u_dpr) * k;
+      } else {
+        col = mix(col, col * 0.75, (1. - smoothstep(0., 0.7, v_edge)) * 0.5 * k);
+        col += vec3(0.2) * smoothstep(0.8, 1., v_edge) * k;
+      }
+    }
+    // Shattered glass: a thin pale line along every crack (each shard draws its own side), fading
+    // as the shards turn into creatures. Not on the shape's outer border.
+    }
+    if (u_cracks > 0.5) {
+      float px = v_d * u_dpr;
+      float line = smoothstep(1.6, 0.4, px) * step(0.5, v_crack) * (1. - v_mm);
+      col = mix(col, u_white > 0.5 ? vec3(0.45, 0.46, 0.5) : vec3(0.86, 0.87, 0.88), line * 0.85);   // dark cracks on white glass
+    }
+    o = vec4(col, 1.);
+  }`);
+
+// --- bodies + antennae (distance field on one quad per butterfly) ---
+const bodyProg = program(`
+  layout(location=0) in vec2 a_c;
+  ${INST_IN}
+  ${CLIP}
+  uniform float u_S;
+  out vec2 v_q; out float v_wy; flat out float v_m, v_fx, v_L, v_ph, v_rot, v_seed, v_depth; flat out vec2 v_vel; flat out vec4 v_quat;
+  void main() {
+    float L = i_bs * u_S;
+    vec2 q = vec2(a_c.x * (0.7 * L + 2.), mix(-(0.9 * L + 2.), 1.3 * L + 2., a_c.y * 0.5 + 0.5));
+    float c = cos(i_rot), s = sin(i_rot);
+    vec2 w = i_pos + vec2(q.x * c - q.y * s, q.x * s + q.y * c);
+    if (u_mirror > 0.5) w.y = 2. * u_horizon - w.y;
+    v_q = q; v_wy = w.y; v_m = i_m; v_fx = i_fx; v_L = L; v_ph = i_phase;
+    v_rot = i_rot; v_seed = i_seed; v_quat = i_quat; v_depth = i_depth; v_vel = i_vel;
+    gl_Position = i_m < 0.01 || splitOut() ? vec4(2., 2., 2., 1.) : clip(w);
+  }`, `
+  in vec2 v_q; in float v_wy; flat in float v_m, v_fx, v_L, v_ph, v_rot, v_seed, v_depth; flat in vec4 v_quat; flat in vec2 v_vel;
+  uniform float u_coc, u_velOut;
+  uniform vec4 u_color; uniform float u_lw, u_dpr, u_mirror, u_horizon, u_main; uniform int u_c;
+  vec3 qrot(vec4 q, vec3 v) { return v + 2. * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+  float h11(float n) { return fract(sin(n * 91.345) * 47453.21); }
+  float h31(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+  float n3(vec3 p) {   // 3D value noise
+    vec3 i = floor(p), f = fract(p), u = f * f * (3. - 2. * f);
+    return mix(mix(mix(h31(i), h31(i + vec3(1, 0, 0)), u.x), mix(h31(i + vec3(0, 1, 0)), h31(i + vec3(1, 1, 0)), u.x), u.y),
+               mix(mix(h31(i + vec3(0, 0, 1)), h31(i + vec3(1, 0, 1)), u.x), mix(h31(i + vec3(0, 1, 1)), h31(i + vec3(1, 1, 1)), u.x), u.y), u.z);
+  }
+  float ridge(vec3 p) { return 1. - abs(2. * n3(p) - 1.); }   // thin bright lines where the noise crosses 0.5
+  out vec4 o;
+  void emit(vec3 c, float a) {   // colour, or the depth-of-field / motion-blur maps
+    o = u_coc > 0.5 ? vec4(v_depth, 0., 0., a) : u_velOut > 0.5 ? vec4(clamp(v_vel / 1200. + 0.5, 0., 1.), 0., a) : vec4(c, a);
+  }
+  float seg(vec2 p, vec2 a, vec2 b) { vec2 pa = p - a, ba = b - a; return length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0., 1.)); }
+  float ell(vec2 q, vec2 r) { float k0 = length(q / r), k1 = length(q / (r * r)); return k0 * (k0 - 1.) / max(k1, 1e-4); }
+  mat2 rot(float a) { float c = cos(a), s = sin(a); return mat2(c, s, -s, c); }   // maps (sin a, cos a) to (0, 1)
+  void main() {
+    if (u_mirror > 0.5 && v_wy < u_horizon) discard;   // reflection only below the waterline
+    float m = v_m, L = v_L, d;
+    if (u_c == 4 || u_c == 5) {                           // eyeball / 8-ball: a shaded sphere that rolls
+      bool pool = u_c == 5;
+      float R = 0.58 * L * m;
+      vec2 q = vec2(v_q.x * cos(v_rot) - v_q.y * sin(v_rot), v_q.x * sin(v_rot) + v_q.y * cos(v_rot)) / max(R, 1e-3);
+      float r2 = dot(q, q);
+      float cov = clamp((1. - sqrt(r2)) * R * u_dpr + 0.5, 0., 1.);
+      if (cov <= 0.) discard;
+      if (u_main < 0.5) { emit(u_color.rgb, u_color.a * cov); return; }   // reflections: flat
+      vec3 n = vec3(q, sqrt(max(0., 1. - r2)));                  // view space: x right, y down, z to viewer
+      vec3 nm = qrot(vec4(-v_quat.xyz, v_quat.w), n);             // into the ball's own frame
+      float c = dot(nm, vec3(0., 0., 1.));                        // iris / number faces +z at rest
+      vec3 col;
+      if (pool) {
+        // 8-ball: glossy black with a white circle and a black "8" painted on the surface.
+        col = vec3(0.05);
+        float aa = 3. / max(R * u_dpr, 1.);
+        if (c > 0.6) {
+          vec2 uv = nm.xy / 0.42;                                  // 1 at the circle's edge
+          float disc = smoothstep(1. + aa, 1. - aa, length(uv));
+          col = mix(col, vec3(0.95, 0.94, 0.9), disc);
+          // The "8": two stacked rings, the top one a little smaller.
+          float d8 = min(abs(length(uv - vec2(0., -0.27)) - 0.2) - 0.075,
+                         abs(length(uv - vec2(0., 0.23)) - 0.25) - 0.085);
+          col = mix(col, vec3(0.05), smoothstep(aa, -aa, d8) * disc);
+        }
+      } else {
+        // Sclera: warm white with faint redness toward the edge.
+        col = mix(vec3(0.97, 0.95, 0.92), vec3(0.93, 0.78, 0.76), pow(1. - n.z, 3.) * 0.6);
+        // Iris: per-eye colour with radial fibres and a dark limbal ring; then the pupil.
+        float hue = h11(v_seed);
+        vec3 iris = hue < 0.3 ? vec3(0.22, 0.45, 0.72) : hue < 0.55 ? vec3(0.32, 0.55, 0.32)
+                  : hue < 0.8 ? vec3(0.55, 0.4, 0.18) : vec3(0.38, 0.22, 0.1);
+        vec3 tang = normalize(nm - c * vec3(0., 0., 1.) + 1e-5);
+        float fib = 0.75 + 0.5 * fract(sin(floor(atan(tang.y, tang.x) * 18.) * 12.9898) * 43758.5);
+        float irisR = 0.5, pupilR = 0.2, ac = acos(clamp(c, -1., 1.));
+        // Bloodshot: every eye has some veins, skewed light. blood = 0.05 + 0.5·u⁴ with u uniform, so
+        // the median eye is ~0.08 (barely there), only ~1 in 10 goes past 0.33, and the max is 0.55.
+        // Veins are a branching network on the ball's surface, denser toward the back.
+        float blood = 0.05 + 0.5 * pow(h11(v_seed * 3.7 + 1.3), 4.);
+        {
+          vec3 sp = nm * 2.6 + v_seed * 7.;
+          float veins = pow(ridge(sp), 12.) + 0.55 * pow(ridge(sp * 2.2 + 4.1), 18.);
+          float far = smoothstep(irisR + 0.08, irisR + 1.1, ac);
+          col = mix(col, vec3(0.96, 0.74, 0.72), blood * far * 0.45);                       // general redness
+          col = mix(col, vec3(0.72, 0.1, 0.1), clamp(veins * blood * (0.35 + 0.65 * far) * 1.6, 0., 0.95));
+        }
+        if (ac < irisR) {
+          col = iris * mix(fib, 0.55, smoothstep(irisR * 0.75, irisR, ac));
+          col = mix(col, vec3(0.03), smoothstep(pupilR + 0.015, pupilR - 0.015, ac));
+        } else col = mix(col, iris * 0.5, smoothstep(irisR + 0.04, irisR, ac));
+      }
+      // Light from the upper left, plus a glossy highlight.
+      vec3 Ld = normalize(vec3(-0.45, -0.55, 0.7));
+      float lit = max(dot(n, Ld), 0.);
+      col *= pool ? 0.6 + 0.4 * lit : 0.45 + 0.55 * lit;
+      if (pool) col += vec3(0.07) * pow(1. - n.z, 2.) * lit;   // faint rim light so the black ball reads as round
+      col += pow(max(dot(n, normalize(Ld + vec3(0., 0., 1.))), 0.), 60.) * 0.9;
+      emit(col, u_color.a * cov);
+      return;
+    }
+    if (u_c == 3) {                                       // manta: long tapering whip tail, swaying slowly
+      float sc = L * m, beat = v_ph * 0.2;
+      vec2 a = vec2(0., 0.42) * sc, b = vec2(sin(beat - 1.2) * 0.1, 1.28) * sc;
+      vec2 pa = v_q - a, ba = b - a;
+      float h = clamp(dot(pa, ba) / dot(ba, ba), 0., 1.);
+      d = length(pa - ba * h) - mix(0.035, 0.008, h) * sc;
+      float cov = clamp(0.5 - d * u_dpr, 0., 1.);
+      if (cov <= 0.) discard;
+      emit(u_color.rgb, u_color.a * cov);
+      return;
+    }
+    if (u_c == 2) {                                       // fish: tail fin + eyes
+      float sc = L * m, ph = v_ph * 0.45, y0 = 0.74;
+      // Follow the body's swish (same curve as the vertex shader), then flick a little extra.
+      float off = sin(ph - y0 * 1.5) * 0.2 * y0 * y0 + sin(ph) * 0.03;
+      float slope = -1.5 * cos(ph - y0 * 1.5) * 0.2 * y0 * y0 + sin(ph - y0 * 1.5) * 0.4 * y0;
+      float ang = atan(slope) + sin(ph - 1.8) * 0.35;
+      vec2 p = rot(ang) * (v_q - vec2(off, y0) * sc);
+      float t1 = ell(rot(0.55) * (p - vec2(0.12, 0.2) * sc), vec2(0.095, 0.25) * sc);
+      float t2 = ell(rot(-0.55) * (p - vec2(-0.12, 0.2) * sc), vec2(0.095, 0.25) * sc);
+      float root = ell(p - vec2(0., 0.04) * sc, vec2(0.06, 0.11) * sc);
+      d = min(min(t1, t2), root);
+      // Eyes: two small light dots near the front (main pass only).
+      if (u_main > 0.5) {
+        float de = min(length(v_q - vec2(0.12, -0.32) * sc), length(v_q - vec2(-0.12, -0.32) * sc)) - 0.035 * sc;
+        float ce = clamp(0.5 - de * u_dpr, 0., 1.);
+        if (ce > 0.) { emit(vec3(0.93, 0.92, 0.88), ce); return; }
+      }
+      float cov = clamp(0.5 - d * u_dpr, 0., 1.);
+      if (cov <= 0.) discard;
+      emit(u_color.rgb, u_color.a * cov);
+      return;
+    }
+    if (u_c == 0) {                                       // butterfly: slim body + antennae
+      vec2 r = vec2(L * 0.09 * m, L * 0.62 * m);
+      float k0 = length(v_q / r), k1 = length(v_q / (r * r));
+      float de = k0 * (k0 - 1.) / max(k1, 1e-4);         // ellipse distance (approx.)
+      vec2 a0 = vec2(0., -0.4 * L * m);
+      float da = min(seg(v_q, a0, vec2(0.22 * L * v_fx * m, -0.85 * L * m)),
+                     seg(v_q, a0, vec2(-0.22 * L * v_fx * m, -0.85 * L * m))) - u_lw * 0.5;
+      d = min(de, da);
+    } else {                                              // bird: plump body + round head
+      vec2 r = vec2(L * 0.13 * m, L * 0.4 * m), q = v_q - vec2(0., 0.04 * L * m);
+      float k0 = length(q / r), k1 = length(q / (r * r));
+      d = min(k0 * (k0 - 1.) / max(k1, 1e-4), length(v_q - vec2(0., -0.33 * L * m)) - 0.11 * L * m);
+    }
+    float cov = clamp(0.5 - d * u_dpr, 0., 1.);
+    if (cov <= 0.) discard;
+    emit(u_color.rgb, u_color.a * cov);
+  }`);
+
+// --- crisp solid shape while assembled ---
+const solidProg = program(VS_QUAD, `
+  ${SHEEN}
+  ${GALAXY}
+  ${PAPER}
+  uniform vec2 u_res; uniform float u_dpr, u_alpha, u_irid, u_qrN, u_rr, u_white; uniform int u_kind; uniform sampler2D u_qr, u_textMask; uniform vec2 u_textBox;
+  out vec4 o;
+  void main() {
+    vec2 p = vec2(gl_FragCoord.x, u_res.y * u_dpr - gl_FragCoord.y) / u_dpr;
+    vec2 d = p - u_center;
+    float cov;
+    if (u_kind == 0) {
+      vec2 q = abs(d) - vec2(u_S * 0.5 - u_rr);
+      float sd = length(max(q, 0.)) + min(max(q.x, q.y), 0.) - u_rr;
+      cov = clamp(0.5 - sd * u_dpr, 0., 1.);
+    } else if (u_kind == 3) {   // text: the letters' mask, smoothly filtered
+      vec2 g = d / u_S / u_textBox + 0.5;
+      if (any(lessThan(g, vec2(0.))) || any(greaterThan(g, vec2(1.)))) discard;
+      float m = texture(u_textMask, g).r - 0.5;
+      cov = clamp(m / max(fwidth(m), 1e-4) + 0.5, 0., 1.);   // one-pixel antialiased edge at the 50% contour
+    } else if (u_kind == 2) {
+      cov = clamp(0.5 - (length(d) - u_S * 0.5) * u_dpr, 0., 1.);
+    } else if (u_kind == 4) {
+      cov = clamp(0.5 - moonSD(d, u_S) * u_dpr, 0., 1.);
+    } else {
+      vec2 g = (d + u_S * 0.5) / u_S;
+      if (any(lessThan(g, vec2(0.))) || any(greaterThanEqual(g, vec2(1.)))) discard;
+      cov = texelFetch(u_qr, ivec2(floor(g * u_qrN)), 0).r;
+    }
+    vec3 col = u_paperTex > 0.5 ? paperCol(zq(p)) : u_galaxy > 0.5 ? galaxy(p) : u_irid > 0.5 ? shapeSheen(p) : vec3(0.067);
+    if (u_paperTex > 0.5 && u_pKind >= 0) {
+      cov = clamp(0.5 - raggedSD(p) * u_dpr, 0., 1.);
+      col = mix(col, PAPER_CORE, tornFringe(p) * 0.92);
+    }
+    if (u_white > 0.5) col = vec3(0.97, 0.96, 0.93);
+    if (cov <= 0.) discard;
+    o = vec4(col, u_alpha * cov);
+  }`);
+
+// --- backgrounds: base fill (modes) ---
+const BG = { plain: 0, paper: 1, meadow: 2, pond: 3, clouds: 4, grid: 5 };
+const bgProg = program(VS_QUAD, `
+  uniform vec2 u_res; uniform float u_dpr; uniform int u_mode; uniform sampler2D u_paper;
+  uniform vec4 u_leaves[10]; uniform float u_leafS[10]; uniform vec4 u_spots[26];
+  out vec4 o;
+  vec3 hex(float r, float g, float b) { return vec3(r, g, b) / 255.; }
+  void main() {
+    vec2 p = vec2(gl_FragCoord.x, u_res.y * u_dpr - gl_FragCoord.y) / u_dpr;
+    float y = p.y / u_res.y;
+    vec3 col;
+    if (u_mode == 0) col = hex(243., 240., 232.);
+    else if (u_mode == 1) {
+      // Paper texture (baked) + swaying leaf shade (multiply) + drifting sun spots (screen).
+      col = texture(u_paper, gl_FragCoord.xy / (u_res * u_dpr)).rgb;
+      for (int i = 0; i < 10; i++) {
+        vec4 L = u_leaves[i];
+        vec2 d = p - L.xy; float c = cos(L.w), s = sin(L.w);
+        vec2 q = vec2(d.x * c + d.y * s, -d.x * s + d.y * c); q.x /= u_leafS[i];
+        col *= mix(vec3(1.), hex(175., 162., 138.), 0.1 * max(0., 1. - length(q) / L.z));
+      }
+      for (int i = 0; i < 26; i++) {
+        vec4 sp = u_spots[i];
+        float t = length(p - sp.xy) / sp.z;
+        float f = t < 0.5 ? mix(1., 0.35, t / 0.5) : mix(0.35, 0., clamp((t - 0.5) / 0.5, 0., 1.));
+        col += sp.w * f * hex(255., 236., 200.) * (1. - col);
+      }
+    }
+    else if (u_mode == 2) col = y < 0.7 ? mix(hex(242., 241., 233.), hex(241., 239., 228.), y / 0.7) : mix(hex(241., 239., 228.), hex(233., 234., 217.), (y - 0.7) / 0.3);
+    else if (u_mode == 3) col = mix(hex(233., 238., 238.), hex(223., 232., 234.), y);
+    else if (u_mode == 4) col = mix(hex(223., 232., 240.), hex(241., 239., 232.), y);
+    else col = hex(241., 242., 239.);
+    o = vec4(col, 1.);
+  }`);
+
+// --- paper texture, baked once per size: uneven tone, fibres, specks ---
+const paperProg = program(VS_QUAD, `
+  ${NOISE}
+  uniform vec2 u_res; uniform float u_dpr;
+  out vec4 o;
+  float h1(vec2 c, float k) { return hash(c * 1.37 + k * 17.13); }
+  float seg(vec2 p, vec2 a, vec2 b) { vec2 pa = p - a, ba = b - a; return length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0., 1.)); }
+  void main() {
+    vec2 p = gl_FragCoord.xy / u_dpr;
+    vec3 col = vec3(241., 237., 227.) / 255.;
+    float n = fbm(p / 110.) - 0.5;
+    col = n < 0. ? mix(col, vec3(120., 100., 70.) / 255., -n * 0.14) : mix(col, vec3(1.), n * 0.16);
+    // Fibres: one short stroke per 16px cell, checked in the 3x3 neighbourhood.
+    vec2 cell = floor(p / 16.);
+    for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) {
+      vec2 c = cell + vec2(dx, dy);
+      vec2 a = (c + vec2(h1(c, 1.), h1(c, 2.))) * 16.;
+      float ang = h1(c, 3.) * 6.2831853, len = 4. + h1(c, 4.) * 18.;
+      vec2 b = a + vec2(cos(ang), sin(ang)) * len;
+      float w = 0.4 + h1(c, 5.) * 0.6;
+      float cov = clamp((w * 0.5 - seg(p, a, b)) * u_dpr + 0.5, 0., 1.);
+      if (cov <= 0.) continue;
+      bool dark = h1(c, 6.) < 0.5;
+      float al = dark ? 0.05 + h1(c, 7.) * 0.07 : 0.12 + h1(c, 7.) * 0.18;
+      col = mix(col, dark ? vec3(110., 95., 70.) / 255. : vec3(1.), al * cov);
+    }
+    // Specks: about one per 30x30 px.
+    vec2 sc = floor(p / 30.);
+    vec2 sp = (sc + vec2(h1(sc, 8.), h1(sc, 9.))) * 30.;
+    float sz = 0.4 + h1(sc, 10.) * 0.9;
+    if (all(lessThan(abs(p - sp), vec2(sz * 0.5)))) col = mix(col, vec3(90., 75., 55.) / 255., 0.08 + h1(sc, 11.) * 0.15);
+    o = vec4(col, 1.);
+  }`);
+
+// --- meadow grass (instanced curved strips) and flowers ---
+const bladeProg = program(`
+  layout(location=0) in vec2 a_v;        // (t along blade, side)
+  layout(location=1) in vec4 i_a;        // x, y, height, width
+  layout(location=2) in vec4 i_b;        // lean, phase, layer, gust bin
+  layout(location=3) in vec4 i_col;
+  layout(location=4) in vec4 i_fl;
+  ${CLIP}
+  uniform float u_time; uniform float u_gust[48]; uniform int u_flower;
+  out vec4 v_col; out vec2 v_q; flat out float v_fr;
+  void main() {
+    float x = i_a.x, y = i_a.y, h = i_a.z;
+    float sway = sin(u_time * 0.9 + x * 0.004 + i_b.y) * 0.12 + sin(u_time * 2.1 + i_b.y) * 0.03;
+    float bend = i_b.x + sway + u_gust[int(i_b.w)];
+    vec2 P0 = vec2(x, y), P1 = vec2(x + bend * h * 0.15, y - h * 0.55), P2 = vec2(x + bend * h * 0.8, y - h * (1. - abs(bend) * 0.25));
+    if (u_flower == 1) {
+      v_fr = 2. + i_b.z * 1.6;
+      v_q = a_v * v_fr * 2.;
+      v_col = i_fl;
+      gl_Position = i_fl.a <= 0. ? vec4(2., 2., 2., 1.) : clip(P2 + v_q);
+      return;
+    }
+    float t = a_v.x;
+    vec2 B = (1. - t) * (1. - t) * P0 + 2. * (1. - t) * t * P1 + t * t * P2;
+    vec2 tg = normalize(2. * (1. - t) * (P1 - P0) + 2. * t * (P2 - P1));
+    B += vec2(-tg.y, tg.x) * a_v.y * i_a.w * 0.5;
+    v_col = i_col; v_q = vec2(0.); v_fr = 0.;
+    gl_Position = clip(B);
+  }`, `
+  in vec4 v_col; in vec2 v_q; flat in float v_fr;
+  uniform int u_flower; uniform float u_dpr; uniform float u_time;
+  out vec4 o;
+  void main() {
+    if (u_flower == 1) {
+      float d = 1e9;
+      for (int k = 0; k < 5; k++) {
+        float an = float(k) / 5. * 6.2831853;
+        d = min(d, length(v_q - vec2(cos(an), sin(an)) * v_fr) - v_fr * 0.8);
+      }
+      float cov = clamp(0.5 - d * u_dpr, 0., 1.);
+      if (cov <= 0.) discard;
+      o = vec4(v_col.rgb, v_col.a * cov);
+      return;
+    }
+    o = v_col;
+  }`);
+
+// --- soft sprites (cloud puffs) and dots (grid) ---
+const spriteProg = program(`
+  layout(location=0) in vec2 a_c;
+  layout(location=1) in vec3 i_p;        // x, y, radius
+  ${CLIP}
+  uniform float u_scale, u_offY;
+  out vec2 v_c;
+  void main() { v_c = a_c; gl_Position = clip(i_p.xy + vec2(0., i_p.z * u_offY) + a_c * i_p.z * u_scale); }`, `
+  in vec2 v_c; uniform vec4 u_color; uniform int u_square;
+  out vec4 o;
+  void main() {
+    if (u_square == 1) { o = u_color; return; }
+    float d = length(v_c);
+    float f = d < 0.45 ? mix(1., 0.75, d / 0.45) : mix(0.75, 0., clamp((d - 0.45) / 0.55, 0., 1.));
+    o = vec4(u_color.rgb, u_color.a * f);
+  }`);
+const lineProg = program(`layout(location=0) in vec2 a_p; ${CLIP} void main() { gl_Position = clip(a_p); }`,
+  `uniform vec4 u_color; out vec4 o; void main() { o = u_color; }`);
+
+// --- ink / heat feedback (half resolution) ---
+const feedbackProg = program(VS_QUAD, `
+  in vec2 uv;
+  uniform sampler2D prev, mask; uniform vec2 px; uniform float time, decay, eps, flow, aspect, thin, heatDecay;
+  out vec4 o;
+  ${NOISE}
+  vec2 curl(vec2 p) {
+    float e = 0.02;
+    return vec2(fbm(p + vec2(0, e)) - fbm(p - vec2(0, e)), fbm(p - vec2(e, 0)) - fbm(p + vec2(e, 0))) / (2. * e);
+  }
+  void main() {
+    vec2 v = curl(vec2(uv.x * aspect, uv.y) * 2.5 + vec2(time * 0.03, -time * 0.02));
+    vec2 s = uv - v * flow * vec2(1. / aspect, 1.);
+    float c = texture(prev, s).r * 0.7
+      + 0.075 * (texture(prev, s + vec2(px.x, 0)).r + texture(prev, s - vec2(px.x, 0)).r
+               + texture(prev, s + vec2(0, px.y)).r + texture(prev, s - vec2(0, px.y)).r);
+    // Dither so faint ink keeps fading in 8 bits; dense ink thins quickly, the wash lingers.
+    c = c * decay - eps - thin * c * c + (hash(uv * 517.3 + fract(time * 7.13)) - 0.5) / 255.;
+    vec2 m1 = px * 2.5;
+    float m = texture(mask, uv).r * 0.4
+      + 0.15 * (texture(mask, uv + vec2(m1.x, 0)).r + texture(mask, uv - vec2(m1.x, 0)).r
+              + texture(mask, uv + vec2(0, m1.y)).r + texture(mask, uv - vec2(0, m1.y)).r);
+    c = max(c, m);
+    // Heat (green): a short-lived halo around airborne butterflies, for the shimmer.
+    vec2 h1 = px * 2.;
+    float h = 0.2 * (texture(prev, s).g + texture(prev, s + vec2(h1.x, 0)).g + texture(prev, s - vec2(h1.x, 0)).g
+                   + texture(prev, s + vec2(0, h1.y)).g + texture(prev, s - vec2(0, h1.y)).g);
+    h = max(h * heatDecay - 0.004, m * 0.9);
+    o = vec4(clamp(c, 0., 1.), clamp(h, 0., 1.), 0., 1.);
+  }`);
+
+// --- fluid ink: a stable-fluids solver (velocity → curl/vorticity → divergence → pressure →
+// projection → advection). Velocities are in sim-grid texels per second. ---
+const FS_HEAD = `in vec2 uv; out vec4 o; uniform vec2 tx;   // tx: sim texel size
+  vec4 S(sampler2D t, vec2 off) { return texture(t, uv + off * tx); }`;
+const fluidSplat = program(`
+  layout(location=0) in vec2 a_c;
+  layout(location=1) in vec4 i_p;     // creature x, y (CSS px), velocity (sim texels/s)
+  ${CLIP}
+  uniform float u_radius;
+  out vec2 v_c; flat out vec2 v_vel;
+  void main() { v_c = a_c; v_vel = i_p.zw; gl_Position = clip(i_p.xy + a_c * u_radius); }`, `
+  in vec2 v_c; flat in vec2 v_vel; uniform float u_force; out vec4 o;
+  void main() { o = vec4(v_vel * exp(-dot(v_c, v_c) * 4.) * u_force, 0., 1.); }`);
+const fluidCurl = program(VS_QUAD, `${FS_HEAD} uniform sampler2D vel;
+  void main() { o = vec4(0.5 * (S(vel, vec2(1, 0)).y - S(vel, vec2(-1, 0)).y - S(vel, vec2(0, 1)).x + S(vel, vec2(0, -1)).x), 0., 0., 1.); }`);
+const fluidVort = program(VS_QUAD, `${FS_HEAD} ${NOISE}
+  uniform sampler2D vel, curl; uniform float dt, strength, drift, time, aspect;
+  void main() {
+    float L = S(curl, vec2(-1, 0)).x, R = S(curl, vec2(1, 0)).x, B = S(curl, vec2(0, -1)).x, T = S(curl, vec2(0, 1)).x, C = S(curl, vec2(0)).x;
+    vec2 f = 0.5 * vec2(abs(T) - abs(B), abs(R) - abs(L));
+    f = f / (length(f) + 1e-4) * strength * C; f.y *= -1.;
+    // gentle ambient current (curl noise) so the ink never fully settles
+    vec2 q = vec2(uv.x * aspect, uv.y) * 2.5 + vec2(time * 0.03, -time * 0.02);
+    float e = 0.02;
+    vec2 n = vec2(fbm(q + vec2(0, e)) - fbm(q - vec2(0, e)), fbm(q - vec2(e, 0)) - fbm(q + vec2(e, 0))) / (2. * e);
+    o = vec4(S(vel, vec2(0)).xy + (f + n * drift) * dt, 0., 1.);
+  }`);
+const fluidDiv = program(VS_QUAD, `${FS_HEAD} uniform sampler2D vel;
+  void main() { o = vec4(0.5 * (S(vel, vec2(1, 0)).x - S(vel, vec2(-1, 0)).x + S(vel, vec2(0, 1)).y - S(vel, vec2(0, -1)).y), 0., 0., 1.); }`);
+const fluidScale = program(VS_QUAD, `${FS_HEAD} uniform sampler2D src; uniform float k;
+  void main() { o = S(src, vec2(0)) * k; }`);
+const fluidPressure = program(VS_QUAD, `${FS_HEAD} uniform sampler2D pres, divg;
+  void main() { o = vec4((S(pres, vec2(-1, 0)).x + S(pres, vec2(1, 0)).x + S(pres, vec2(0, -1)).x + S(pres, vec2(0, 1)).x - S(divg, vec2(0)).x) * 0.25, 0., 0., 1.); }`);
+const fluidGrad = program(VS_QUAD, `${FS_HEAD} uniform sampler2D pres, vel;
+  void main() { o = vec4(S(vel, vec2(0)).xy - 0.5 * vec2(S(pres, vec2(1, 0)).x - S(pres, vec2(-1, 0)).x, S(pres, vec2(0, 1)).x - S(pres, vec2(0, -1)).x), 0., 1.); }`);
+const fluidAdvect = program(VS_QUAD, `${FS_HEAD} uniform sampler2D vel, src; uniform float dt, diss;
+  void main() {
+    // Advect velocity, and bring the water to rest at the walls (no streaks along the screen edges).
+    vec2 e = smoothstep(vec2(0.), tx * 3., uv) * smoothstep(vec2(0.), tx * 3., 1. - uv);
+    o = texture(src, uv - dt * texture(vel, uv).xy * tx) / (1. + diss * dt) * e.x * e.y;
+  }`);
+// Ink: advected by the flow, fading (dense ink thins faster), and stamped by the airborne creatures.
+const fluidDye = program(VS_QUAD, `in vec2 uv; out vec4 o;
+  uniform sampler2D vel, src, mask; uniform vec2 tx, mpx; uniform float dt, diss, thin;
+  void main() {
+    float c = texture(src, uv - dt * texture(vel, uv).xy * tx).r;
+    c = max(0., c / (1. + diss * dt) - thin * c * c * dt);
+    vec2 m1 = mpx * 2.5;
+    float m = texture(mask, uv).r * 0.4 + 0.15 * (texture(mask, uv + vec2(m1.x, 0)).r + texture(mask, uv - vec2(m1.x, 0)).r
+            + texture(mask, uv + vec2(0, m1.y)).r + texture(mask, uv - vec2(0, m1.y)).r);
+    o = vec4(max(c, m), 0., 0., 1.);
+  }`);
+
+// --- motion blur: smear along each pixel's on-screen velocity (shutter open ~1/20 s). Pixels next to a
+// moving creature borrow its velocity, so the streak extends past its outline. ---
+const motionProg = program(VS_QUAD, `in vec2 uv; out vec4 o;
+  uniform sampler2D scene, vel; uniform vec2 res; uniform float shutter, reach;
+  vec2 V(vec2 p) { return (texture(vel, p).rg - 0.5) * 1200. * shutter; }   // blur length in CSS px
+  void main() {
+    vec2 v = V(uv); float best = dot(v, v);
+    for (int i = 0; i < 8; i++) {   // dilate: pick up nearby movers so their streaks reach past their edges
+      float an = float(i) * 0.785398;
+      vec2 vn = V(uv + vec2(cos(an), sin(an)) * reach / res);
+      float m = dot(vn, vn);
+      if (m > best) { best = m; v = vn; }
+    }
+    vec3 c0 = texture(scene, uv).rgb;
+    if (best < 0.25) { o = vec4(c0, 1.); return; }
+    vec2 d = v / res;
+    float jit = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    vec3 sum = vec3(0.);
+    for (int i = 0; i < 14; i++) sum += texture(scene, uv + d * ((float(i) + jit) / 14. - 0.5)).rgb;
+    o = vec4(sum / 14., 1.);
+  }`);
+
+// --- glow / bloom: bright parts of the finished frame, blurred at decreasing sizes (dual Kawase)
+// and added back. "Bright" means vivid colour only: white things (the page, clouds, light spots) are
+// background, and sink into the fog of war instead of glowing. ---
+const bloomPre = program(VS_QUAD, `in vec2 uv; out vec4 o; uniform sampler2D src, gmask; uniform vec2 px; uniform float u_gm;
+  vec3 bright(vec3 c) {
+    float mx = max(c.r, max(c.g, c.b)), sat = mx - min(c.r, min(c.g, c.b)), l = dot(c, vec3(0.333));
+    return c * smoothstep(0.42, 0.9, mx) * smoothstep(0.12, 0.45, sat);
+  }
+  void main() {
+    o = vec4(0.25 * (bright(texture(src, uv + vec2(-px.x, -px.y)).rgb) + bright(texture(src, uv + vec2(px.x, -px.y)).rgb)
+                   + bright(texture(src, uv + vec2(-px.x, px.y)).rgb) + bright(texture(src, uv + vec2(px.x, px.y)).rgb))
+           + texture(gmask, uv).r * u_gm * vec3(0.3, 0.3, 0.29), 1.);   // white creatures (glow mask)
+  }`);
+const bloomDown = program(VS_QUAD, `in vec2 uv; out vec4 o; uniform sampler2D src; uniform vec2 px;
+  void main() {
+    o = (texture(src, uv) * 4. + texture(src, uv - px) + texture(src, uv + px)
+       + texture(src, uv + vec2(px.x, -px.y)) + texture(src, uv + vec2(-px.x, px.y))) / 8.;
+  }`);
+const bloomUp = program(VS_QUAD, `in vec2 uv; out vec4 o; uniform sampler2D src; uniform vec2 px;
+  void main() {
+    vec4 s = texture(src, uv + vec2(-2. * px.x, 0.)) + texture(src, uv + vec2(2. * px.x, 0.))
+           + texture(src, uv + vec2(0., -2. * px.y)) + texture(src, uv + vec2(0., 2. * px.y))
+           + (texture(src, uv + vec2(-px.x, px.y)) + texture(src, uv + vec2(px.x, px.y))
+            + texture(src, uv + vec2(-px.x, -px.y)) + texture(src, uv + vec2(px.x, -px.y))) * 2.;
+    o = s / 12.;
+  }`);
+// Fog of war: with glow on, the scene sinks into the dark under slowly drifting banks of fog. Colourful
+// things are the light sources: they keep their colour, and the light they throw (a very wide blur of the
+// glow) dimly reveals the ground and lights up the fog around them in their own colour.
+const bloomFinal = program(VS_QUAD, `${NOISE}
+  in vec2 uv; out vec4 o; uniform sampler2D frame, glow, wide, gmask; uniform float k, u_lit, u_time, u_dpr, u_gm;
+  float fog(vec2 p) {   // domain-warped fbm, drifting sideways and slowly churning
+    vec2 q = p + vec2(u_time * 0.035, u_time * 0.01);
+    vec2 w = vec2(fbm(q * 0.8 + u_time * 0.02), fbm(q * 0.8 + 7.3 - u_time * 0.017));
+    float n = fbm(q + w * 1.6) * 0.6 + fbm(q * 2.3 + w * 2.2 + 3.1) * 0.3 + fbm(q * 5.1 - w + 9.) * 0.1;
+    return smoothstep(0.25, 0.85, n);
+  }
+  void main() {
+    vec3 f = texture(frame, uv).rgb;
+    vec3 wl = texture(wide, uv).rgb;
+    float lit = 1. - exp(-dot(wl, vec3(0.333)) * u_lit);
+    vec2 p = gl_FragCoord.xy / u_dpr / 260.;               // fog scale in CSS px, so it's the same at any resolution
+    float d = fog(p) * smoothstep(0.12, 0.5, dot(f, vec3(0.333)));   // only over the (light) background: silhouettes stay crisp in front
+    vec3 dark = f * vec3(0.12, 0.13, 0.16)                    // the ground, dim
+              + vec3(0.2, 0.21, 0.26) * d                     // fog banks, blue-grey
+              + wl * d * 0.9;                                 // fog glowing with nearby light
+    float mx = max(f.r, max(f.g, f.b)), vivid = smoothstep(0.08, 0.3, mx - min(f.r, min(f.g, f.b))) * smoothstep(0.15, 0.4, mx);
+    float own = max(vivid, texture(gmask, uv).r * u_gm);   // light sources aren't fogged
+    o = vec4(mix(dark, f, max(lit * 0.3, own)) + texture(glow, uv).rgb * k, 1.);
+  }`);
+
+// --- depth of field, done in layers like a camera sees it: the page (and anything on it) is sharp; the
+// creatures lifted off it are drawn into their own transparent layer, which is blurred by how far each
+// is from the page and laid back over the sharp page. Out-of-focus creatures become soft and see-through
+// at the edges, and lose their inner detail, like real defocus. ---
+const DOF_TAPS = 48;
+const dofProg = program(VS_QUAD, `in vec2 uv; out vec4 o;
+  uniform sampler2D scene, fg, coc; uniform vec2 px; uniform float maxR;
+  void main() {
+    vec3 base = texture(scene, uv).rgb;
+    // Blur radius here: the largest blur of any lifted creature within reach (so blur spreads past edges).
+    float near = texture(coc, uv).r;
+    for (int i = 0; i < 8; i++) {
+      float an = float(i) * 0.785398;
+      near = max(near, texture(coc, uv + vec2(cos(an), sin(an)) * maxR * 0.5 * px).r);
+      near = max(near, texture(coc, uv + vec2(cos(an + 0.39), sin(an + 0.39)) * maxR * px).r);
+    }
+    if (near < 0.005) { vec4 f = texture(fg, uv); o = vec4(base * (1. - f.a) + f.rgb, 1.); return; }
+    float R = near * maxR;
+    vec4 acc = vec4(0.);
+    for (int i = 0; i < ${DOF_TAPS}; i++) {   // even disc of samples (golden-angle spiral)
+      float fi = float(i) + 0.5, r = sqrt(fi / ${DOF_TAPS}.) * R, an = fi * 2.39996323;
+      acc += texture(fg, uv + vec2(cos(an), sin(an)) * r * px);
+    }
+    acc /= ${DOF_TAPS}.;
+    o = vec4(base * (1. - acc.a) + acc.rgb, 1.);   // premultiplied layer over the sharp page
+  }`);
+
+// --- final composite: shimmer, ink, chroma, riso, grain ---
+const compositeProg = program(VS_QUAD, `
+  in vec2 uv;
+  uniform sampler2D scene, trail, dye, airMask; uniform vec2 res, tpx; uniform float fluidOn, liquidOn, thermalOn, kaleidoOn, lensOn;
+  // Thermal camera "ironbow" palette: cold black → blue → purple → red → orange → yellow → white-hot.
+  vec3 ironbow(float t) {
+    vec3 c = mix(vec3(0., 0., 0.04), vec3(0.1, 0., 0.35), smoothstep(0., 0.15, t));
+    c = mix(c, vec3(0.55, 0., 0.55), smoothstep(0.15, 0.35, t));
+    c = mix(c, vec3(0.9, 0.15, 0.2), smoothstep(0.35, 0.55, t));
+    c = mix(c, vec3(1., 0.5, 0.), smoothstep(0.55, 0.72, t));
+    c = mix(c, vec3(1., 0.85, 0.2), smoothstep(0.72, 0.88, t));
+    return mix(c, vec3(1., 1., 0.92), smoothstep(0.88, 1., t));
+  }
+  uniform float time, aspect, flight, inkOn, shimOn, printOn, chromaOn, grainOn, pixelOn, pixelSize, ditherOn, dotSize, hatchOn, hatchScale;
+  // Pen sketch: distance (px) to the nearest of a family of parallel lines → 1 on a stroke.
+  float hatchLine(vec2 p, float ang, float spacing, float width) {
+    float v = dot(p, vec2(-sin(ang), cos(ang))) / spacing;
+    float f = abs(fract(v) - 0.5) * spacing;
+    return smoothstep(width + 0.7, width - 0.2, f);
+  }
+  const float BAYER[64] = float[64](0., 32., 8., 40., 2., 34., 10., 42., 48., 16., 56., 24., 50., 18., 58., 26.,
+    12., 44., 4., 36., 14., 46., 6., 38., 60., 28., 52., 20., 62., 30., 54., 22., 3., 35., 11., 43., 1., 33., 9., 41.,
+    51., 19., 59., 27., 49., 17., 57., 25., 15., 47., 7., 39., 13., 45., 5., 37., 63., 31., 55., 23., 61., 29., 53., 21.);
+  out vec4 o;
+  ${NOISE}
+  const vec3 paper = vec3(0.953, 0.941, 0.910), ink = vec3(0.09, 0.10, 0.14);
+  float lum(vec3 c) { return dot(c, vec3(0.333)); }
+  vec3 shade(vec2 p) {
+    vec2 d = vec2(0.);
+    float shine = 0.;
+    if (shimOn > 0.5) {
+      vec2 e = tpx * 2.;
+      float gx = texture(trail, p + vec2(e.x, 0)).g - texture(trail, p - vec2(e.x, 0)).g;
+      float gy = texture(trail, p + vec2(0, e.y)).g - texture(trail, p - vec2(0, e.y)).g;
+      float h = texture(trail, p).g;
+      vec2 q = p * vec2(aspect, 1.) * 9.;
+      vec2 ripple = vec2(noise(q + vec2(0., time * 2.2)), noise(q + vec2(7.3, -time * 2.2))) - 0.5;
+      d = vec2(gx, gy) * 0.01 + ripple * h * 0.009;
+      shine = (ripple.x + ripple.y) * h * 0.06;
+    }
+    vec3 base = texture(scene, p).rgb;
+    vec3 bent = vec3(texture(scene, p + d * 1.3).r, texture(scene, p + d).g, texture(scene, p + d * 0.7).b);
+    vec3 col = lum(base) < 0.5 ? base : mix(base, bent, 0.75);
+    if (inkOn > 0.5 || fluidOn > 0.5) {
+      // Ink trails (fading swirl) and/or liquid ink (fluid simulation): use whichever is darker.
+      float tr = max(inkOn > 0.5 ? texture(trail, p + d).r : 0., fluidOn > 0.5 ? texture(dye, p + d).r : 0.);
+      float grain = 0.9 + 0.2 * noise((p + d) * res * 0.12);
+      float amt = smoothstep(0.02, 0.45, tr) * 0.32 * grain + smoothstep(0.35, 0.95, tr) * 0.6;
+      float onPaper = smoothstep(0.3, 0.8, lum(base));
+      col *= mix(vec3(1.), mix(paper, ink, clamp(amt, 0., 0.92)) / paper, onPaper);
+    }
+    return col + shine;
+  }
+  float dots(vec2 px, float coverage, float cell, float ang) {
+    mat2 r = mat2(cos(ang), -sin(ang), sin(ang), cos(ang));
+    vec2 g = r * px / cell;
+    float dist = length(fract(g) - 0.5);
+    float rad = sqrt(clamp(coverage, 0., 1.)) * 0.75;
+    return smoothstep(rad + 0.7 / cell, rad - 0.7 / cell, dist);
+  }
+  void main() {
+    // Pixel: everything is evaluated once per chunky block (at its centre).
+    vec2 U = pixelOn > 0.5 ? (floor(uv * res / pixelSize) + 0.5) * pixelSize / res : uv;
+    if (kaleidoOn > 0.5) {
+      // Kaleidoscope: fold every direction around the centre into one mirrored 30° wedge (6-fold
+      // symmetry). The wedge slowly turns, so the pattern keeps evolving.
+      vec2 c = (U - 0.5) * vec2(aspect, 1.);
+      float seg = 6.2831853 / 6., a = mod(atan(c.y, c.x) + time * 0.06, seg);
+      a = min(a, seg - a);
+      U = length(c) * vec2(cos(a), sin(a)) / vec2(aspect, 1.) + 0.5;
+    }
+    // Lens: gentle barrel distortion (zoomed in a touch so no empty corners) and colour fringing that
+    // grows toward the edges; the vignette is applied further down.
+    vec2 lc = (uv - 0.5) * vec2(aspect, 1.);
+    float lr = length(lc) / length(vec2(aspect, 1.) * 0.5);   // 0 centre → 1 corner
+    vec2 fringe = vec2(0.);
+    if (lensOn > 0.5) {
+      vec2 c = (U - 0.5) * vec2(aspect, 1.);
+      float r2 = dot(c, c), k = 0.09;
+      c *= (1. + k * r2) / (1. + k * dot(vec2(aspect, 1.) * 0.5, vec2(aspect, 1.) * 0.5));   // corners land exactly on the corners
+      U = c / vec2(aspect, 1.) + 0.5;
+      fringe = (U - 0.5) * vec2(1., 1. / aspect) * 0.012 * lr * lr;
+    }
+    vec3 col;
+    if (chromaOn > 0.5 || lensOn > 0.5) {
+      vec2 off = (U - 0.5) * vec2(1., 1. / aspect) * 0.011 * flight * chromaOn + fringe;
+      col = vec3(shade(U + off).r, shade(U).g, shade(U - off).b);
+    } else col = shade(U);
+    if (thermalOn > 0.5) {
+      // Temperature: cool background with slow variation, a lukewarm assembled shape, hot airborne
+      // creatures (soft, like a thermal sensor), warm wakes from the heat buffer, plus sensor noise.
+      float obj = smoothstep(0.6, 0.2, lum(texture(scene, U).rgb));
+      vec2 m1 = tpx * 1.5;
+      float air = texture(airMask, U).r * 0.4 + 0.15 * (texture(airMask, U + vec2(m1.x, 0)).r + texture(airMask, U - vec2(m1.x, 0)).r
+                + texture(airMask, U + vec2(0, m1.y)).r + texture(airMask, U - vec2(0, m1.y)).r);
+      float T = 0.08 + 0.07 * noise(U * vec2(aspect, 1.) * 3. + time * 0.04);
+      T = max(T, obj * 0.42);
+      T = max(T, air * (0.85 + 0.12 * obj));
+      T = max(T, texture(trail, U).g * 0.6);
+      T += (hash(U * res + fract(time * 7.7) * 91.) - 0.5) * 0.035;
+      col = ironbow(clamp(T, 0., 1.));
+    }
+    if (printOn > 0.5) {
+      vec2 px = U * res;
+      float cell = mix(4., 9., flight) * res.y / 1600.;
+      float dark = clamp((lum(paper) - lum(col)) / (lum(paper) - 0.06), 0., 1.);
+      float sat = smoothstep(0.12, 0.45, max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b)));
+      vec2 mis = vec2(1., -0.7) * mix(3., 8., flight) / res;
+      float ghost = clamp((lum(paper) - lum(shade(U + mis))) / (lum(paper) - 0.06), 0., 1.) * 0.85;
+      float k = dots(px, dark, cell, 0.785);
+      float m = dots(px + vec2(2.5, -1.5) * res.y / 1600., max(sat, ghost), cell, 0.262);
+      vec3 riso = paper;
+      riso = mix(riso, riso * vec3(1.0, 0.35, 0.62), m * 0.9);
+      riso = mix(riso, riso * vec3(0.16, 0.17, 0.22), k * 0.95);
+      col = riso;
+    }
+    if (grainOn > 0.5) col += (hash(U * res + fract(time * 13.7) * 100.) - 0.5) * (0.05 + 0.07 * flight);
+    if (lensOn > 0.5) col *= mix(vec3(1.), vec3(0.42, 0.38, 0.34), smoothstep(0.35, 1.05, lr));   // vignette, slightly warm
+    if (hatchOn > 0.5) {
+      // Tone becomes layers of pen hatching (more layers as it darkens); edges become pen contours.
+      float sc = hatchScale, l = clamp((lum(col) - 0.07) / (0.84 - 0.07), 0., 1.);
+      vec2 p = U * res;
+      vec2 w = p + (vec2(noise(p * 0.02 / sc), noise(p * 0.02 / sc + 7.3)) - 0.5) * 5. * sc;   // hand wobble
+      float ink = 0.;
+      ink = max(ink, hatchLine(w, 0.785, 7. * sc, 0.5 * sc) * smoothstep(0.92, 0.85, l));
+      ink = max(ink, hatchLine(w, -0.785, 7. * sc, 0.5 * sc) * smoothstep(0.66, 0.6, l));
+      ink = max(ink, hatchLine(w, 0.05, 5. * sc, 0.55 * sc) * smoothstep(0.42, 0.36, l));
+      ink = max(ink, hatchLine(w, 1.62, 4. * sc, 0.65 * sc) * smoothstep(0.2, 0.14, l));
+      ink = max(ink, 0.9 * smoothstep(0.06, 0.02, l));   // the very darkest becomes solid ink
+      vec2 dx = vec2(1.5 * sc / res.x, 0.), dy = vec2(0., 1.5 * sc / res.y);
+      // Contours around shapes and creatures (read straight from the scene: cheap, and the soft ink
+      // washes don't get outlined).
+      float e = length(vec2(lum(texture(scene, U + dx).rgb) - lum(texture(scene, U - dx).rgb),
+                            lum(texture(scene, U + dy).rgb) - lum(texture(scene, U - dy).rgb)));
+      ink = max(ink, smoothstep(0.12, 0.3, e));
+      col = mix(paper, vec3(0.09, 0.09, 0.13), ink);
+    }
+    if (pixelOn > 0.5) {
+      // 1-bit: each block becomes ink or paper, using an 8×8 Bayer ordered dither for the in-between tones.
+      vec2 cell = mod(floor(uv * res / pixelSize), 8.);
+      float thr = (BAYER[int(cell.y) * 8 + int(cell.x)] + 0.5) / 64.;
+      float l = clamp((lum(col) - 0.07) / (0.84 - 0.07), 0., 1.);   // near-paper tones count as white, so the page stays clean
+      col = l > thr ? paper : vec3(0.06, 0.06, 0.07);
+    } else if (ditherOn > 0.5) {
+      // 1-bit stipple at full resolution: thresholds from interleaved gradient noise (evenly scattered,
+      // no grid), one dot per screen point, so tones read as fine stippling rather than a pattern.
+      vec2 cell = floor(uv * res / dotSize);
+      float thr = fract(52.9829189 * fract(dot(cell, vec2(0.06711056, 0.00583715))));
+      float l = pow(clamp((lum(col) - 0.07) / (0.84 - 0.07), 0., 1.), 0.9);
+      col = l > thr ? paper : vec3(0.06, 0.06, 0.07);
+    }
+    o = vec4(col, 1.);
+  }`);
+
+// =====================================================================================
+// Framebuffers (recreated on resize)
+// =====================================================================================
+const SAMPLES = Math.min(4, gl.getParameter(gl.MAX_SAMPLES));
+let velT, motionT;   // motion blur: velocity map (half res) and result
+let dofT, cocT, fgT;   // depth of field: result (full res), blur map (half res), lifted-creature layer (half res)
+let finalT, glowMask, bloomLv = [];   // the finished frame (when glowing), and the glow's mip chain
+let msFbo, msRb, scene, paperT, mask, trails = [], cur = 0, paperDirty = true;
+const fluid = { vel: [], pres: [], dye: [], div: null, curl: null, sw: 1, sh: 1 };
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  PW = Math.round(W * DPR); PH = Math.round(H * DPR);
+  cv.width = PW; cv.height = PH;
+  S0 = Math.min(W, H) * 0.38; applyZoom();
+  if (msRb) { gl.deleteRenderbuffer(msRb); gl.deleteFramebuffer(msFbo); }
+  msRb = gl.createRenderbuffer();
+  gl.bindRenderbuffer(gl.RENDERBUFFER, msRb);
+  gl.renderbufferStorageMultisample(gl.RENDERBUFFER, SAMPLES, gl.RGBA8, PW, PH);
+  msFbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, msFbo);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, msRb);
+  freeTarget(scene); scene = target2D(PW, PH);
+  freeTarget(paperT); paperT = target2D(PW, PH); paperDirty = true;
+  freeTarget(dofT); dofT = target2D(PW, PH);
+  freeTarget(finalT); finalT = target2D(PW, PH);
+  bloomLv.forEach(freeTarget);
+  bloomLv = [2, 4, 8, 16, 32, 64].map(d => target2D(Math.max(1, Math.round(PW / d)), Math.max(1, Math.round(PH / d)), FLOAT_OK ? HALF : undefined));
+  freeTarget(glowMask); glowMask = target2D(Math.max(1, Math.round(W / 2)), Math.max(1, Math.round(H / 2)));
+  freeTarget(velT); velT = target2D(Math.max(1, Math.round(W / 2)), Math.max(1, Math.round(H / 2)));
+  freeTarget(motionT); motionT = target2D(PW, PH);
+  freeTarget(cocT); cocT = target2D(Math.max(1, Math.round(W / 2)), Math.max(1, Math.round(H / 2)));
+  freeTarget(fgT); fgT = target2D(Math.max(1, Math.round(PW / 2)), Math.max(1, Math.round(PH / 2)));
+  resetInk();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+function resetInk() {
+  const tw = Math.max(1, Math.round(W / 2)), th = Math.max(1, Math.round(H / 2));
+  freeTarget(mask); mask = target2D(tw, th);
+  trails.forEach(freeTarget); trails = [target2D(tw, th), target2D(tw, th)];
+  if (FLOAT_OK) {   // fluid: velocity/pressure at quarter resolution, ink at half
+    const sw = Math.max(1, Math.round(W / 4)), sh = Math.max(1, Math.round(H / 4));
+    [...fluid.vel, ...fluid.pres, ...fluid.dye, fluid.div, fluid.curl].forEach(freeTarget);
+    Object.assign(fluid, {
+      sw, sh,
+      vel: [target2D(sw, sh, HALF), target2D(sw, sh, HALF)],
+      pres: [target2D(sw, sh, HALF), target2D(sw, sh, HALF)],
+      div: target2D(sw, sh, HALF), curl: target2D(sw, sh, HALF),
+      dye: [target2D(tw, th, HALF), target2D(tw, th, HALF)],
+    });
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+// Airborne creatures as velocity splats (x, y, vx, vy).
+const splatBuf = gl.createBuffer(), splatVAO = gl.createVertexArray();
+gl.bindVertexArray(splatVAO); attr(quadBuf, 0, 2); attr(splatBuf, 1, 4, 16, 0, 1); gl.bindVertexArray(null);
+let splatData = new Float32Array(0), splatCount = 0;
+function fluidPass(pg, target, uniforms) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo); gl.viewport(0, 0, target.w, target.h);
+  gl.useProgram(pg.pr);
+  let unit = 0;
+  for (const [name, v] of Object.entries(uniforms)) {
+    if (v && v.tex) { bindTex(unit, v.tex); gl.uniform1i(pg.u(name), unit++); }
+    else if (Array.isArray(v)) gl.uniform2f(pg.u(name), v[0], v[1]);
+    else gl.uniform1f(pg.u(name), v);
+  }
+  gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+const swap = pair => { pair.reverse(); };
+function stepFluid(dt) {
+  const f = fluid, tx = [1 / f.sw, 1 / f.sh];
+  // 1. creatures push the water (additive splats into the current velocity)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f.vel[0].fbo); gl.viewport(0, 0, f.sw, f.sh);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  gl.useProgram(fluidSplat.pr);
+  gl.uniform2f(fluidSplat.u('u_res'), W, H);
+  gl.uniform1f(fluidSplat.u('u_radius'), BSIZE * S * 1.6);
+  gl.uniform1f(fluidSplat.u('u_force'), 0.07 * dt * 60);
+  gl.bindVertexArray(splatVAO); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, splatCount);
+  gl.disable(gl.BLEND);
+  // 2. vorticity (keeps curls alive) + ambient drift
+  fluidPass(fluidCurl, f.curl, { tx, vel: f.vel[0] });
+  fluidPass(fluidVort, f.vel[1], { tx, vel: f.vel[0], curl: f.curl, dt, strength: 22, drift: 2.5, time: fxTime, aspect: W / H }); swap(f.vel);
+  // 3. make it incompressible: divergence → pressure (Jacobi) → subtract the pressure gradient
+  fluidPass(fluidDiv, f.div, { tx, vel: f.vel[0] });
+  fluidPass(fluidScale, f.pres[1], { tx, src: f.pres[0], k: 0.8 }); swap(f.pres);
+  for (let i = 0; i < 20; i++) { fluidPass(fluidPressure, f.pres[1], { tx, pres: f.pres[0], divg: f.div }); swap(f.pres); }
+  fluidPass(fluidGrad, f.vel[1], { tx, pres: f.pres[0], vel: f.vel[0] }); swap(f.vel);
+  // 4. move everything along the flow
+  fluidPass(fluidAdvect, f.vel[1], { tx, vel: f.vel[0], src: f.vel[0], dt, diss: 0.5 }); swap(f.vel);
+  fluidPass(fluidDye, f.dye[1], { tx, mpx: [1 / mask.w, 1 / mask.h], vel: f.vel[0], src: f.dye[0], mask, dt, diss: 0.65, thin: 2.6 }); swap(f.dye);
+}
+addEventListener('resize', resize); resize();
+
+// =====================================================================================
+// Backgrounds (CPU side: small simulations feeding the GPU)
+// =====================================================================================
+const BACKGROUNDS = [['plain', 'Plain'], ['paper', 'Paper & light'], ['meadow', 'Meadow'], ['pond', 'Pond'], ['clouds', 'Clouds'], ['grid', 'Grid']];
+let bgMode = BACKGROUNDS.some(([id]) => id === params.get('bg')) ? params.get('bg') : 'paper';
+let bgTime = 0;
+const airborne = () => P.filter(p => p._m > 0.1);
+function binAirborne(cell) {
+  const bins = new Map();
+  for (const p of airborne()) {
+    const key = ((p._x / cell) | 0) + ',' + ((p._y / cell) | 0);
+    (bins.get(key) || bins.set(key, []).get(key)).push(p);
+  }
+  return bins;
+}
+
+// Paper & light
+const LEAVES = Array.from({ length: 10 }, () => ({
+  x: Math.random(), y: Math.random(), r: 0.08 + Math.random() * 0.14, stretch: 1.4 + Math.random(),
+  rot: Math.random() * Math.PI, f: 0.03 + Math.random() * 0.04, p: Math.random() * 6.3,
+}));
+const SPOTS = Array.from({ length: 26 }, () => ({
+  x: Math.random(), y: Math.random(), r: 0.04 + Math.random() * 0.12,
+  f: 0.04 + Math.random() * 0.06, p: Math.random() * 6.3, a: 0.35 + Math.random() * 0.4,
+}));
+const leafU = new Float32Array(40), leafS = new Float32Array(10), spotU = new Float32Array(104);
+function paperLights(time) {
+  const M = Math.max(W, H);
+  LEAVES.forEach((l, i) => {
+    leafU.set([(l.x + 0.04 * Math.sin(time * l.f * 6.28 + l.p)) * W, (l.y + 0.04 * Math.cos(time * l.f * 5.1 + l.p)) * H,
+               l.r * M, l.rot + 0.15 * Math.sin(time * 0.3 + l.p)], i * 4);
+    leafS[i] = l.stretch;
+  });
+  SPOTS.forEach((sp, i) => {
+    spotU.set([(sp.x + 0.05 * Math.sin(time * sp.f * 6.28 + sp.p)) * W, (sp.y + 0.05 * Math.cos(time * sp.f * 4.7 + sp.p)) * H,
+               sp.r * M, sp.a * (0.75 + 0.25 * Math.sin(time * 0.9 + sp.p * 3))], i * 4);
+  });
+}
+
+// Meadow
+const NBINS = 48, gust = new Float32Array(NBINS);
+let bladeCount = 0, bladeW = 0, bladeH = 0;
+const bladeBuf = gl.createBuffer();
+const STRIP = 8;   // segments per blade
+const stripV = [];
+for (let i = 0; i <= STRIP; i++) stripV.push(i / STRIP, -1, i / STRIP, 1);
+const stripBuf = buffer(new Float32Array(stripV));
+function bladeVAOFor(vbuf, size) {
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  attr(vbuf, 0, size);
+  const st = 16 * 4;
+  attr(bladeBuf, 1, 4, st, 0, 1); attr(bladeBuf, 2, 4, st, 16, 1); attr(bladeBuf, 3, 4, st, 32, 1); attr(bladeBuf, 4, 4, st, 48, 1);
+  gl.bindVertexArray(null);
+  return vao;
+}
+const bladeVAO = bladeVAOFor(stripBuf, 2), flowerVAO = bladeVAOFor(quadBuf, 2);
+function buildMeadow() {
+  bladeW = W; bladeH = H;
+  let sd = 5;
+  const r = () => (sd = (sd * 16807) % 2147483647) / 2147483647;
+  const layers = [
+    { n: W / 6, y: 0.80, h: [0.06, 0.12], w: 1.2, col: [185, 195, 170], a: 0.45 },
+    { n: W / 7, y: 0.88, h: [0.09, 0.17], w: 1.8, col: [160, 175, 145], a: 0.55 },
+    { n: W / 9, y: 0.97, h: [0.12, 0.24], w: 2.6, col: [135, 155, 120], a: 0.6 },
+  ];
+  const flowers = [[232, 170, 180], [240, 210, 140], [200, 185, 225], [250, 245, 235]];
+  const data = [];
+  layers.forEach((L, li) => {
+    for (let i = 0; i < L.n; i++) {
+      const fl = r() < 0.09 ? flowers[(r() * flowers.length) | 0] : null;
+      const x = r() * W, y = H * (L.y + r() * 0.04), h = H * (L.h[0] + r() * (L.h[1] - L.h[0]));
+      const w = L.w * (0.7 + r() * 0.6), lean = (r() - 0.5) * 0.5, ph = r() * 6.3;
+      data.push(x, y, h, w, lean, ph, li, Math.min(NBINS - 1, (x / W * NBINS) | 0),
+                ...L.col.map(c => c / 255), L.a,
+                ...(fl ? [...fl.map(c => c / 255), 0.55 + li * 0.15] : [0, 0, 0, 0]));
+    }
+  });
+  bladeCount = data.length / 16;
+  gl.bindBuffer(gl.ARRAY_BUFFER, bladeBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+}
+function updateMeadow(dt) {
+  if (bladeW !== W || bladeH !== H) buildMeadow();
+  const tgt = new Float32Array(NBINS);
+  for (const p of airborne()) {
+    const near = Math.exp(-Math.max(0, H - p._y) / (H * 0.18)) * p._m;
+    if (near < 0.02) continue;
+    const bi = p._x / W * NBINS;
+    for (let i = Math.max(0, Math.floor(bi) - 3); i <= Math.min(NBINS - 1, Math.floor(bi) + 3); i++) {
+      const d = i + 0.5 - bi;
+      tgt[i] += Math.sign(d) * near * Math.exp(-d * d / 4) * 0.9;
+    }
+  }
+  for (let i = 0; i < NBINS; i++) gust[i] += (clamp(tgt[i], -1.2, 1.2) - gust[i]) * Math.min(1, dt * 3);
+}
+
+// Clouds: puffs on springs; airborne butterflies shove them aside, then they drift back.
+let puffs = [], cloudW = 0, cloudH = 0;
+const puffBuf = gl.createBuffer(), puffVAO = gl.createVertexArray();
+gl.bindVertexArray(puffVAO); attr(quadBuf, 0, 2); attr(puffBuf, 1, 3, 12, 0, 1); gl.bindVertexArray(null);
+let puffData = new Float32Array(0);
+function buildClouds() {
+  cloudW = W; cloudH = H; puffs = [];
+  let sd = 3;
+  const r = () => (sd = (sd * 16807) % 2147483647) / 2147483647;
+  const unit = Math.min(W, H) / 800;
+  for (let i = 0, n = Math.round(W / 140); i < n; i++) {
+    const cx = r() * (W + 400) - 200, cy = H * (0.08 + r() * 0.85), size = (0.7 + r() * 0.8) * unit;
+    const speed = 6 + r() * 8;
+    for (let j = 0, m = 9 + (r() * 9 | 0); j < m; j++) {
+      const ang = r() * Math.PI * 2, d = Math.sqrt(r());
+      puffs.push({
+        ax: cx + Math.cos(ang) * d * 120 * size, ay: cy + Math.sin(ang) * d * 40 * size - (1 - d) * 18 * size,
+        rad: (30 + r() * 45) * size * (1.2 - d * 0.5), speed: speed * (1 + cy / H * 0.6),
+        ox: 0, oy: 0, vx: 0, vy: 0,
+      });
+    }
+  }
+  puffData = new Float32Array(puffs.length * 3);
+}
+function updateClouds(dt) {
+  if (cloudW !== W || cloudH !== H) buildClouds();
+  if (dt > 0) {
+    const CELL = 120, bins = binAirborne(CELL), margin = 260;
+    for (const pf of puffs) {
+      pf.ax += pf.speed * dt;
+      if (pf.ax > W + margin) pf.ax -= W + margin * 2;
+      const x = pf.ax + pf.ox, y = pf.ay + pf.oy;
+      let px = 0, py = 0;
+      const bx = (x / CELL) | 0, by = (y / CELL) | 0, reach = pf.rad + 50;
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const list = bins.get((bx + dx) + ',' + (by + dy));
+        if (!list) continue;
+        for (const p of list) {
+          const ddx = x - p._x, ddy = y - p._y, d = Math.hypot(ddx, ddy);
+          if (d >= reach || d < 0.01) continue;
+          const f = (1 - d / reach) * p._m * 220;
+          px += ddx / d * f + Math.sin(p.heading) * f * 0.4;
+          py += ddy / d * f - Math.cos(p.heading) * f * 0.4;
+        }
+      }
+      const pm = Math.hypot(px, py), cap = 320;
+      if (pm > cap) { px *= cap / pm; py *= cap / pm; }
+      const fx = px - pf.ox * 4 - pf.vx * 2.6, fy = py - pf.oy * 4 - pf.vy * 2.6;
+      pf.vx += fx * dt; pf.vy += fy * dt;
+      pf.ox += pf.vx * dt; pf.oy += pf.vy * dt;
+    }
+  }
+  puffs.forEach((pf, i) => puffData.set([pf.ax + pf.ox, pf.ay + pf.oy, pf.rad], i * 3));
+  gl.bindBuffer(gl.ARRAY_BUFFER, puffBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, puffData, gl.DYNAMIC_DRAW);
+}
+
+// Small value-noise helper (CPU side) for gentle currents.
+function hash2(x, y) {
+  let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+function vnoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash2(xi, yi), b = hash2(xi + 1, yi), c = hash2(xi, yi + 1), d = hash2(xi + 1, yi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+
+// Pollen & dust motes: tiny specks drifting on a gentle current with a slight lift; airborne creatures
+// push them along their path and swirl them sideways, then they settle back. Three layers: small
+// golden pollen, pale grey dust, and a few big soft out-of-focus ones in front.
+let motes = null;
+const moteBuf = gl.createBuffer(), moteVAO = gl.createVertexArray();
+gl.bindVertexArray(moteVAO); attr(quadBuf, 0, 2); attr(moteBuf, 1, 3, 12, 0, 1); gl.bindVertexArray(null);
+function updateMotes(dt) {
+  if (!motes || motes.W !== W || motes.H !== H) {
+    const n = Math.round(W * H / 3600), list = [];
+    for (let i = 0; i < n; i++) {
+      const r = Math.random(), layer = r < 0.08 ? 2 : r < 0.55 ? 0 : 1;   // 0 pollen, 1 dust, 2 bokeh
+      list.push({ x: Math.random() * W, y: Math.random() * H, vx: 0, vy: 0, layer, ph: Math.random() * 6.3,
+                  size: layer === 2 ? 6 + Math.random() * 8 : 1.2 + Math.random() * 1.6 });
+    }
+    motes = { W, H, list, data: [new Float32Array(n * 3), new Float32Array(n * 3), new Float32Array(n * 3)] };
+  }
+  const bins = dt > 0 ? binAirborne(70) : null, tt = bgTime;
+  const counts = [0, 0, 0];
+  for (const m of motes.list) {
+    if (dt > 0) {
+      // ambient drift: a slow curl-ish current from value noise, plus a slight upward lift
+      const a = vnoise(m.x * 0.004 + tt * 0.05, m.y * 0.004) * Math.PI * 4;
+      let fx = Math.cos(a) * 6 - m.vx * 1.6, fy = Math.sin(a) * 6 - 3 - m.vy * 1.6;   // drift + drag
+      const bx = (m.x / 70) | 0, by = (m.y / 70) | 0;
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const list = bins.get((bx + dx) + ',' + (by + dy));
+        if (!list) continue;
+        for (const p of list) {
+          const ex = m.x - p._x, ey = m.y - p._y, d = Math.hypot(ex, ey);
+          if (d > 60 || d < 0.01) continue;
+          const w = (1 - d / 60) * p._m;
+          const pvx = p._vx || 0, pvy = p._vy || 0;
+          fx += (pvx * 0.6 + (-pvy * Math.sign(ex * pvy - ey * pvx)) * 0.35) * w * 1.1;   // wake: carried along + swirled
+          fy += (pvy * 0.6 + (pvx * Math.sign(ex * pvy - ey * pvx)) * 0.35) * w * 1.1;
+        }
+      }
+      m.vx += fx * dt; m.vy += fy * dt;
+      m.x += m.vx * dt; m.y += m.vy * dt;
+      if (m.x < -20) m.x += W + 40; else if (m.x > W + 20) m.x -= W + 40;
+      if (m.y < -20) m.y += H + 40; else if (m.y > H + 20) m.y -= H + 40;
+    }
+    const tw = 0.7 + 0.3 * Math.sin(tt * (1.3 + m.ph * 0.2) + m.ph * 7);   // twinkle
+    motes.data[m.layer].set([m.x, m.y, m.size * tw], counts[m.layer]++ * 3);
+  }
+  motes.counts = counts;
+}
+function drawMotes(dt) {
+  updateMotes(dt);
+  const looks = [   // layer: colour (with alpha), sprite scale
+    { color: [0.9, 0.68, 0.24, 0.6], scale: 1.4 },     // pollen: warm gold, soft glowing dot
+    { color: [0.45, 0.41, 0.37, 0.4], scale: 1.1 },    // dust: grey-brown
+    { color: [0.95, 0.8, 0.45, 0.12], scale: 1 },      // bokeh: big, soft, faint
+  ];
+  looks.forEach((lk, i) => {
+    gl.bindBuffer(gl.ARRAY_BUFFER, moteBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, motes.data[i].subarray(0, motes.counts[i] * 3), gl.DYNAMIC_DRAW);
+    drawSprites(moteVAO, motes.counts[i], { color: lk.color, scale: lk.scale });
+  });
+}
+
+// Grid: dots that bend away from the airborne butterflies.
+const GAP = 22;
+let grid = null;
+const dotBuf = gl.createBuffer(), dotVAO = gl.createVertexArray();
+gl.bindVertexArray(dotVAO); attr(quadBuf, 0, 2); attr(dotBuf, 1, 3, 12, 0, 1); gl.bindVertexArray(null);
+const gridLineBuf = gl.createBuffer(), gridLineVAO = gl.createVertexArray();
+gl.bindVertexArray(gridLineVAO); attr(gridLineBuf, 0, 2); gl.bindVertexArray(null);
+let gridLineCount = 0;
+function updateGrid(dt) {
+  if (!grid || grid.W !== W || grid.H !== H) {
+    const cols = Math.ceil(W / GAP) + 1, rows = Math.ceil(H / GAP) + 1;
+    grid = { W, H, cols, rows, ox: new Float32Array(cols * rows), oy: new Float32Array(cols * rows),
+             dots: new Float32Array(cols * rows * 3), lines: new Float32Array((Math.ceil(rows / 5) * (cols - 1) + Math.ceil(cols / 5) * (rows - 1)) * 4) };
+  }
+  const { cols, rows, ox, oy, dots, lines } = grid;
+  const CELL = 70, R = 70, bins = binAirborne(CELL), k = Math.min(1, dt * 6);
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+    const i = r * cols + c, x = c * GAP, y = r * GAP;
+    if (dt > 0) {
+      let tx = 0, ty = 0;
+      const bx = (x / CELL) | 0, by = (y / CELL) | 0;
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const list = bins.get((bx + dx) + ',' + (by + dy));
+        if (!list) continue;
+        for (const p of list) {
+          const ddx = x - p._x, ddy = y - p._y, d = Math.hypot(ddx, ddy);
+          if (d >= R || d < 0.01) continue;
+          const f = Math.pow(1 - d / R, 2) * p._m * 22;
+          tx += ddx / d * f; ty += ddy / d * f;
+        }
+      }
+      ox[i] += (tx - ox[i]) * k; oy[i] += (ty - oy[i]) * k;
+    }
+    dots[i * 3] = x + ox[i]; dots[i * 3 + 1] = y + oy[i]; dots[i * 3 + 2] = 0.9;
+  }
+  let n = 0;
+  const pt = i => [dots[i * 3], dots[i * 3 + 1]];
+  for (let r = 0; r < rows; r += 5) for (let c = 0; c < cols - 1; c++) { lines.set([...pt(r * cols + c), ...pt(r * cols + c + 1)], n); n += 4; }
+  for (let c = 0; c < cols; c += 5) for (let r = 0; r < rows - 1; r++) { lines.set([...pt(r * cols + c), ...pt((r + 1) * cols + c)], n); n += 4; }
+  gridLineCount = n / 2;
+  gl.bindBuffer(gl.ARRAY_BUFFER, dotBuf); gl.bufferData(gl.ARRAY_BUFFER, dots, gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gridLineBuf); gl.bufferData(gl.ARRAY_BUFFER, lines.subarray(0, n), gl.DYNAMIC_DRAW);
+}
+
+// =====================================================================================
+// Effects state + menu
+// =====================================================================================
+const FX_GROUPS = [
+  ['Texture', [['irid', 'Iridescent'], ['galaxy', 'Galaxy'], ['paper', 'Paper']], true],   // true: pick one
+  ['Scene', [['ink', 'Ink trails'], ['liquid', 'Liquid ink'], ['shimmer', 'Shimmer'], ['pollen', 'Pollen'], ['bloom', 'Glow'], ['motion', 'Motion blur']]],
+  ['Post-processing', [['dof', 'Depth of field'], ['print', 'Riso print'], ['chroma', 'Chroma'], ['grain', 'Grain'], ['pixel', 'Pixel'], ['dither', 'Dither'], ['hatch', 'Pen sketch'], ['thermal', 'Thermal'], ['kaleido', 'Kaleidoscope'], ['lens', 'Lens']]],
+];
+const FX = { pollen: false, motion: false, bloom: false, lens: false, kaleido: false, thermal: false, hatch: false, dither: false, pixel: false, dof: false, ink: false, liquid: false, irid: false, galaxy: false, paper: false, shimmer: false, print: false, chroma: false, grain: false };
+const fxParam = params.get('fx');
+(fxParam ? fxParam.split(',') : ['ink', 'irid', 'shimmer']).forEach(id => { if (id in FX) FX[id] = true; });
+
+const menuBtn = document.getElementById('menuBtn'), menu = document.getElementById('menu');
+const shapeSeg = document.getElementById('shapeSeg'), shapeNote = document.getElementById('shapeNote');
+hint.textContent = 'space: switch shape · scroll: zoom · drag: pan · 0: reset view · p: pause · click: restart';
+// The menu picks a shape and a tiling; together they name one entry in `shapes`.
+const SHAPE_NAMES = ['Square', 'Circle', 'QR code', 'Text', 'Clock', 'Moon', 'Emoji'], TILINGS = ['Grid', 'Voronoi', 'Sunflower', 'Gradient', 'Shards', 'Rings', 'Petals', 'Sticky notes'];
+const tilingSeg = document.getElementById('tilingSeg'), tilingNote = document.getElementById('tilingNote');
+let tiling = Math.max(0, ['grid', 'voronoi', 'sunflower', 'gradient', 'shards', 'rings', 'petals', 'notes'].indexOf(params.get('tiling')));
+const shapeIndex = (sel, til) => {
+  if (sel === 3) return textIdx[til === 1 ? 1 : 0];   // text: Voronoi, otherwise Grid
+  if (sel === 4) return clockIdx[til === 1 ? 1 : 0];
+  if (sel === 6) return emojiIdx[til === 1 ? 1 : 0];
+  const i = shapes.findIndex(s => s.sel === sel && (sel === 2 || s.tiling === til));
+  return i < 0 ? 0 : i;
+};
+const textInput = document.getElementById('textInput');
+textInput.value = currentText;
+textInput.addEventListener('keydown', e => { if (e.key === 'Enter') { setText(textInput.value); textInput.blur(); } });
+textInput.addEventListener('change', () => setText(textInput.value));
+SHAPE_NAMES.forEach((name, sel) => {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.disabled = !shapes.some(s => s.sel === sel);
+  b.onclick = () => setTarget(shapeIndex(sel, tiling));
+  shapeSeg.appendChild(b);
+});
+TILINGS.forEach((name, til) => {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.onclick = () => { tiling = til; setTarget(shapeIndex(shapes[target].sel, tiling)); };
+  tilingSeg.appendChild(b);
+});
+function updateHint() {
+  const sel = shapes[target].sel;
+  [...shapeSeg.children].forEach((b, i) => b.setAttribute('aria-pressed', i === sel));
+  [...tilingSeg.children].forEach((b, i) => b.setAttribute('aria-pressed', sel !== 2 && i === tiling));
+  shapeNote.textContent = !shapes.some(s => s.sel === 2) ? 'QR library failed to load (offline?)'
+    : target !== to ? 'Switches as soon as they land' : '';
+  tilingNote.textContent = sel === 2 ? 'The QR code always uses its own grid.'
+    : (sel === 3 || sel === 4 || sel === 6) && tiling > 1 ? ({ 3: 'Text', 4: 'The clock', 6: 'Emoji' })[sel] + ' uses Grid or Voronoi (showing Grid).' : '';
+  textInput.hidden = sel !== 3;
+}
+let t = 0, last = performance.now(), paused = false;
+function setTarget(i) {
+  target = i;
+  if (t < SWAP_START) { to = target; if (t < LAUNCH) t = LAUNCH; }
+  updateHint();
+}
+updateHint();
+
+// Creature: switching blends the outline, motion and body from the old creature to the new one.
+const startC = Math.max(0, CREATURES.findIndex(([id]) => id === params.get('creature')));
+let cA = startC, cB = startC, cMix = 1;
+const creatureSeg = document.getElementById('creatureSeg');
+CREATURES.forEach(([id, label], i) => {
+  const b = document.createElement('button');
+  b.textContent = label;
+  b.onclick = () => {
+    if (i === cB && cMix >= 1) return;
+    cA = cMix < 0.5 ? cA : cB;   // start from whatever is mostly showing
+    cB = i; cMix = 0;
+    syncCreature();
+  };
+  creatureSeg.appendChild(b);
+});
+function syncCreature() { [...creatureSeg.children].forEach((b, i) => b.setAttribute('aria-pressed', i === cB)); }
+syncCreature();
+
+const bgSeg = document.getElementById('bgSeg');
+BACKGROUNDS.forEach(([id, label]) => {
+  const b = document.createElement('button');
+  b.textContent = label; b.dataset.id = id;
+  b.onclick = () => { bgMode = id; syncBG(); };
+  bgSeg.appendChild(b);
+});
+function syncBG() { [...bgSeg.children].forEach(b => b.setAttribute('aria-pressed', b.dataset.id === bgMode)); }
+syncBG();
+
+const fxRows = document.getElementById('fxRows'), fxNote = document.getElementById('fxNote');
+const fxButtons = [];
+for (const [title, items, exclusive] of FX_GROUPS) {
+  const row = document.createElement('div'); row.className = 'row';
+  const label = document.createElement('label'); label.textContent = title;
+  const seg = document.createElement('div'); seg.className = 'seg';
+  const ids = items.map(([id]) => id);
+  for (const [id, text] of [['none', 'None'], ...items]) {
+    const b = document.createElement('button');
+    b.textContent = text;
+    b.onclick = () => {
+      const inkWas = FX.ink || FX.liquid || FX.shimmer || FX.thermal;
+      if (id === 'none') ids.forEach(k => FX[k] = false);
+      else if (exclusive) { const on = !FX[id]; ids.forEach(k => FX[k] = false); FX[id] = on; }
+      else FX[id] = !FX[id];
+      if (!inkWas && (FX.ink || FX.liquid || FX.shimmer || FX.thermal)) resetInk();   // start with clean buffers
+      syncFX();
+    };
+    seg.appendChild(b);
+    fxButtons.push([b, ids, id]);
+  }
+  row.append(label, seg);
+  fxRows.appendChild(row);
+}
+fxNote.textContent = 'Scene and post-processing options can be combined.';
+function syncFX() {
+  for (const [b, ids, id] of fxButtons) b.setAttribute('aria-pressed', id === 'none' ? !ids.some(k => FX[k]) : FX[id]);
+}
+syncFX();
+
+function setMenu(open) { menu.hidden = !open; menuBtn.setAttribute('aria-expanded', open); }
+menuBtn.addEventListener('click', () => setMenu(menu.hidden));
+let closedByPointer = false;
+document.addEventListener('pointerdown', e => {
+  if (!menu.hidden && !menu.contains(e.target) && !menuBtn.contains(e.target)) { setMenu(false); closedByPointer = true; }
+});
+document.addEventListener('click', e => { const b = e.target.closest('button'); if (b) b.blur(); });
+addEventListener('keydown', e => {
+  if (e.target === textInput) return;   // typing text, not shortcuts
+  if (e.code === 'Space') {   // next shape, keeping the current tiling
+    e.preventDefault();
+    let sel = shapes[target].sel;
+    do sel = (sel + 1) % SHAPE_NAMES.length; while (!shapes.some(s => s.sel === sel));
+    setTarget(shapeIndex(sel, tiling));
+  }
+  else if (e.code === 'KeyP') paused = !paused;
+  else if (e.code === 'Digit0') resetView();
+  else if (e.code === 'Escape') setMenu(false);
+});
+// Scroll to zoom toward the cursor (trackpad pinch arrives as ctrl+wheel and works the same way).
+// The point under the cursor stays put. Drag to pan. Either way the shape's centre stays on screen,
+// so at least a quarter of it is always in view.
+addEventListener('wheel', e => {
+  if (e.target.closest && e.target.closest('#menu')) return;   // let the menu scroll
+  e.preventDefault();
+  const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+  const z1 = clamp(zoomT * Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0015)), 0.35, 8), f = z1 / zoomT;
+  const cx0 = W / 2 + camXT, cy0 = H / 2 + camYT;
+  camXT = e.clientX - (e.clientX - cx0) * f - W / 2; camYT = e.clientY - (e.clientY - cy0) * f - H / 2;
+  zoomT = z1; clampCam();
+}, { passive: false });
+function clampCam() {
+  const lx = W / 2, ly = H / 2;
+  camXT = clamp(camXT, -lx, lx); camYT = clamp(camYT, -ly, ly);
+}
+// Drag to pan. Moves follow the pointer directly (no easing); a press that moves less than 4px is
+// still a click (restart).
+let drag = null, dragged = false;
+cv.addEventListener('pointerdown', e => {
+  if (e.button !== 0) return;
+  dragged = false;
+  drag = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, id: e.pointerId, moving: false };
+});
+addEventListener('pointermove', e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  if (!drag.moving && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 4) return;
+  if (!drag.moving) { drag.moving = true; cv.setPointerCapture(drag.id); cv.style.cursor = 'grabbing'; }
+  camXT += e.clientX - drag.x; camYT += e.clientY - drag.y; clampCam();
+  camX = camXT; camY = camYT; applyZoom();
+  drag.x = e.clientX; drag.y = e.clientY;
+});
+const endDrag = e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  if (drag.moving) { dragged = true; cv.style.cursor = ''; }
+  drag = null;
+};
+addEventListener('pointerup', endDrag); addEventListener('pointercancel', endDrag);
+cv.addEventListener('click', () => {
+  if (closedByPointer) { closedByPointer = false; return; }
+  if (dragged) { dragged = false; return; }   // that was a pan, not a click
+  t = 0; from = to = target; P.forEach(p => p.heading = 0);
+});
+
+// FPS counter
+const fpsEl = document.getElementById('fps'), fpsBtn = document.getElementById('fpsBtn');
+let fpsOn = params.get('fps') === '1';
+try { if (!params.has('fps')) fpsOn = localStorage.getItem('fps') === '1'; } catch {}
+let fpsFrames = 0, fpsStart = performance.now(), fpsWorst = 0;
+function syncFps() {
+  fpsEl.hidden = !fpsOn; fpsBtn.setAttribute('aria-pressed', fpsOn);
+  fpsFrames = 0; fpsStart = performance.now(); fpsWorst = 0;
+  if (fpsOn) fpsEl.textContent = '… fps';
+}
+fpsBtn.onclick = () => { fpsOn = !fpsOn; syncFps(); try { localStorage.setItem('fps', fpsOn ? '1' : '0'); } catch {} };
+syncFps();
+function tickFps(now, frameMs) {
+  if (!fpsOn) return;
+  fpsFrames++; fpsWorst = Math.max(fpsWorst, frameMs);
+  const span = now - fpsStart;
+  if (span >= 500) {
+    fpsEl.textContent = `${Math.round(fpsFrames * 1000 / span)} fps\nworst ${fpsWorst.toFixed(1)} ms`;
+    fpsFrames = 0; fpsStart = now; fpsWorst = 0;
+  }
+}
+
+// =====================================================================================
+// Frame
+// =====================================================================================
+let fxTime = 0;
+function setCommon(pg) {
+  gl.uniform2f(pg.u('u_res'), W, H);
+  const has = n => pg.u(n) !== null;
+  if (has('u_dpr')) gl.uniform1f(pg.u('u_dpr'), DPR);
+  if (has('u_S')) gl.uniform1f(pg.u('u_S'), S);
+  if (has('u_bgTime')) gl.uniform1f(pg.u('u_bgTime'), bgTime);
+  if (has('u_center')) gl.uniform2f(pg.u('u_center'), CX, CY);
+  if (has('u_zoom')) gl.uniform1f(pg.u('u_zoom'), zoom);
+}
+function drawButterflies({ mode = 0, color = [0, 0, 0, 1], mirror = 0, onlyAir = 0, b, split = 0 }) {
+  const pg = bflyProg;
+  gl.useProgram(pg.pr); setCommon(pg);
+  bindTex(0, radiiTex);
+  gl.uniform1i(pg.u('u_radii'), 0); gl.uniform1i(pg.u('u_bfRow'), BF_ROW);
+  gl.uniform1f(pg.u('u_b'), b);
+  gl.uniform1i(pg.u('u_mode'), mode); gl.uniform4fv(pg.u('u_color'), color);
+  gl.uniform1f(pg.u('u_white'), mode === 0 && glowWhite() ? 1 : 0);
+  gl.uniform1f(pg.u('u_irid'), FX.irid ? 1 : 0); gl.uniform1f(pg.u('u_galaxy'), FX.galaxy ? 1 : 0); gl.uniform1f(pg.u('u_paperTex'), FX.paper ? 1 : 0); setTornOutline(pg);
+  gl.uniform1f(pg.u('u_mirror'), mirror); gl.uniform1f(pg.u('u_horizon'), CY + S / 2 + S * 0.05);
+  gl.uniform1f(pg.u('u_onlyAir'), onlyAir); gl.uniform1f(pg.u('u_split'), split);
+  gl.uniform1i(pg.u('u_cA'), cA); gl.uniform1i(pg.u('u_cB'), cB);
+  gl.uniform1f(pg.u('u_cMix'), cMix); gl.uniform1f(pg.u('u_t'), t);
+  gl.uniform1f(pg.u('u_layered'), mode === 0 && shapes[t < T / 2 ? from : to].layered ? 1 : 0);
+  gl.uniform1f(pg.u('u_shadow'), mode === 0 && !mirror && !onlyAir && FX.paper && shapes[t < T / 2 ? from : to].layered ? 1 : 0);
+  gl.uniform1f(pg.u('u_cracks'), mode === 0 && shapes[t < T / 2 ? from : to].cracked ? 1 : 0);
+  gl.bindVertexArray(bflyVAO);
+  gl.drawArraysInstanced(gl.TRIANGLES, 0, K * 6, COUNT);
+}
+// Glow without the Galaxy texture: the shape and creatures are white and are what glows.
+const glowWhite = () => FX.bloom && !FX.galaxy;
+let solidNow = 0;   // this frame's solid-shape overlay opacity (also drawn into the glow mask)
+const bodyColor = () => glowWhite() ? [0.97, 0.96, 0.93, 1] : [0.067, 0.067, 0.067, 1];
+function drawBodies({ color, mirror = 0, coc = 0, vel = 0, split = 0, flat = 0 }) {
+  const pg = bodyProg;
+  gl.useProgram(pg.pr); setCommon(pg);
+  gl.uniform1f(pg.u('u_lw'), Math.max(0.6, S * 0.0035));
+  gl.uniform1f(pg.u('u_mirror'), mirror); gl.uniform1f(pg.u('u_horizon'), CY + S / 2 + S * 0.05);
+  gl.uniform1f(pg.u('u_onlyAir'), 0); gl.uniform1f(pg.u('u_split'), split);
+  gl.uniform1f(pg.u('u_main'), mirror || flat ? 0 : 1);
+  gl.uniform1f(pg.u('u_coc'), coc); gl.uniform1f(pg.u('u_velOut'), vel);
+  gl.bindVertexArray(bodyVAO);
+  // Cross-fade the old and new creature's body while switching.
+  const layers = cA === cB ? [[cB, 1]] : [[cA, 1 - cMix], [cB, cMix]];
+  for (const [c, w] of layers) {
+    if (w <= 0.001) continue;
+    gl.uniform1i(pg.u('u_c'), c);
+    gl.uniform4fv(pg.u('u_color'), [color[0], color[1], color[2], color[3] * w]);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, COUNT);
+  }
+}
+function drawSprites(vao, count, { color, scale = 1, offY = 0, square = 0 }) {
+  const pg = spriteProg;
+  gl.useProgram(pg.pr); setCommon(pg);
+  gl.uniform4fv(pg.u('u_color'), color);
+  gl.uniform1f(pg.u('u_scale'), scale); gl.uniform1f(pg.u('u_offY'), offY); gl.uniform1i(pg.u('u_square'), square);
+  gl.bindVertexArray(vao);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+}
+
+function drawBackground(dt, b) {
+  if (bgMode === 'paper' && paperDirty) {   // bake the paper texture once per size
+    gl.bindFramebuffer(gl.FRAMEBUFFER, paperT.fbo); gl.viewport(0, 0, PW, PH);
+    gl.useProgram(paperProg.pr); setCommon(paperProg);
+    gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    paperDirty = false;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, msFbo); gl.viewport(0, 0, PW, PH);
+  }
+  const pg = bgProg;
+  gl.useProgram(pg.pr); setCommon(pg);
+  gl.uniform1i(pg.u('u_mode'), BG[bgMode]);
+  if (bgMode === 'paper') {
+    paperLights(bgTime);
+    bindTex(1, paperT.tex); gl.uniform1i(pg.u('u_paper'), 1);
+    gl.uniform4fv(pg.u('u_leaves'), leafU); gl.uniform1fv(pg.u('u_leafS'), leafS); gl.uniform4fv(pg.u('u_spots'), spotU);
+  }
+  gl.disable(gl.BLEND);
+  gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.enable(gl.BLEND);
+
+  if (bgMode === 'meadow') {
+    updateMeadow(dt);
+    const bp = bladeProg;
+    gl.useProgram(bp.pr); setCommon(bp);
+    gl.uniform1f(bp.u('u_time'), bgTime); gl.uniform1fv(bp.u('u_gust'), gust);
+    gl.uniform1i(bp.u('u_flower'), 0);
+    gl.bindVertexArray(bladeVAO); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, (STRIP + 1) * 2, bladeCount);
+    gl.uniform1i(bp.u('u_flower'), 1);
+    gl.bindVertexArray(flowerVAO); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, bladeCount);
+  } else if (bgMode === 'pond') {
+    // Reflection of the shape and swarm, mirrored about a line just below the shape.
+    drawButterflies({ mode: 1, color: [0.161, 0.259, 0.29, 0.1], mirror: 1, b });
+    drawBodies({ color: [0.161, 0.259, 0.29, 0.1], mirror: 1 });
+  } else if (bgMode === 'clouds') {
+    updateClouds(dt);
+    drawSprites(puffVAO, puffs.length, { color: [150 / 255, 165 / 255, 185 / 255, 0.28], scale: 1.15, offY: 0.35 });
+    drawSprites(puffVAO, puffs.length, { color: [1, 1, 1, 0.85] });
+  } else if (bgMode === 'grid') {
+    updateGrid(dt);
+    gl.useProgram(lineProg.pr); setCommon(lineProg);
+    gl.uniform4fv(lineProg.u('u_color'), [70 / 255, 95 / 255, 140 / 255, 0.12]);
+    gl.bindVertexArray(gridLineVAO); gl.drawArrays(gl.LINES, 0, gridLineCount);
+    drawSprites(dotVAO, grid.cols * grid.rows, { color: [70 / 255, 95 / 255, 140 / 255, 0.45], square: 1 });
+  }
+}
+
+// Eyeballs roll without slipping: moving by d turns the ball by d / radius around the axis
+// z × direction (z points at the viewer, x right, y down).
+function roll(p, x, y, m) {
+  if (p._rx !== null && m > 0.02) {
+    const dx = x - p._rx, dy = y - p._ry, d = Math.hypot(dx, dy);
+    const R = Math.max(1, 0.58 * BSIZE * p.size * S * m);
+    if (d > 1e-4 && d < 200) {
+      const ang = d / R, s = Math.sin(ang / 2) / d;
+      const r = [-dy * s, dx * s, 0, Math.cos(ang / 2)];   // rotation about (-dy, dx, 0)
+      const [ax, ay, az, aw] = r, [bx, by, bz, bw] = p.q;   // q = r * q
+      const n = [aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx,
+                 aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz];
+      const l = Math.hypot(...n);
+      p.q = n.map(v => v / l);
+    }
+  }
+  p._rx = x; p._ry = y;
+}
+
+function setTornOutline(pg) {
+  const sh = shapes[t < T / 2 ? from : to];
+  gl.uniform1i(pg.u('u_pKind'), sh.kind === 1 || sh.kind === 3 || sh.layered ? -1 : sh.kind);
+  gl.uniform1f(pg.u('u_pRR'), RR * S);
+}
+function drawSolid(alpha) {
+  const pg = solidProg, sh = shapes[t < T / 2 ? from : to];
+    gl.useProgram(pg.pr); setCommon(pg);
+    gl.uniform1f(pg.u('u_white'), glowWhite() ? 1 : 0);
+    gl.uniform1f(pg.u('u_alpha'), alpha); gl.uniform1f(pg.u('u_irid'), FX.irid ? 1 : 0); gl.uniform1f(pg.u('u_galaxy'), FX.galaxy ? 1 : 0); gl.uniform1f(pg.u('u_paperTex'), FX.paper ? 1 : 0); setTornOutline(pg);
+    gl.uniform1i(pg.u('u_kind'), sh.kind); gl.uniform1f(pg.u('u_rr'), RR * S);
+    if (sh.kind === 1) { bindTex(2, qrTex); gl.uniform1i(pg.u('u_qr'), 2); gl.uniform1f(pg.u('u_qrN'), sh.n); }
+    if (sh.kind === 3) { bindTex(3, sh.maskTex); gl.uniform1i(pg.u('u_textMask'), 3); gl.uniform2f(pg.u('u_textBox'), sh.box[0], sh.box[1]); }
+    gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+// Instance order is draw order. Layered (overlapping) shapes need their pieces stacked by z.
+const identityOrder = P.map((_, i) => i), orderCache = new Map();
+function drawOrderFor(si) {
+  if (!shapes[si].layered) return identityOrder;
+  if (!orderCache.has(si)) orderCache.set(si, [...identityOrder].sort((a, b) => P[a].cell[si].z - P[b].cell[si].z));
+  return orderCache.get(si);
+}
+
+function applyZoom() {
+  S = S0 * zoom; CX = W / 2 + camX; CY = H / 2 + camY;
+  resetViewBtn.hidden = zoomT === 1 && camXT === 0 && camYT === 0;   // only shown once the view has moved
+}
+function resetView() { zoomT = 1; camXT = camYT = 0; applyZoom(); }   // eases back to the default view
+resetViewBtn.addEventListener('click', resetView);
+function step(dt) {
+  if (zoom !== zoomT || camX !== camXT || camY !== camYT) {
+    const k = 1 - Math.exp(-dt * 14);
+    zoom += (zoomT - zoom) * k; camX += (camXT - camX) * k; camY += (camYT - camY) * k;
+    if (Math.abs(zoomT - zoom) < 1e-4 && Math.abs(camXT - camX) < 0.05 && Math.abs(camYT - camY) < 0.05) { zoom = zoomT; camX = camXT; camY = camYT; }
+    applyZoom();
+  }
+  updateClock();
+  if (!paused) {
+    t += dt;
+    if (t >= T) { t -= T; from = to; to = target; loopN++; updateHint(); }
+    // Emoji: once per loop, while the swarm is in the air, retarget it to the next emoji.
+    if (t >= 1.2 && t < SWAP_START && emojiLoop !== loopN && shapes[from].sel === 6 && to === target && shapes[target].sel === 6) {
+      emojiLoop = loopN; nextEmoji();
+    }
+    if (!emojiNext && t >= 10.7 && shapes[to].sel === 6) prepareEmoji();   // everyone has landed by ~10.6
+    bgTime += dt;
+    fxTime += dt;   // effects clock (ink swirl, grain, kaleidoscope rotation…) runs whenever unpaused
+  }
+  if (cMix < 1) { cMix = Math.min(1, cMix + dt / 0.8); if (cMix >= 1) cA = cB; }
+  const mi = MANTA_I();
+  flowW = (cA === mi && cA !== cB ? 1 - cMix : 0) + (cB === mi ? cMix : 0);
+  const b = smooth(SWAP_START, SWAP_END, t);
+  let maxA = 0, sumA = 0;
+  const home = t < T / 2 ? from : to;
+  drawOrderFor(home).forEach((pi, i) => {
+    const p = P[pi];
+    const a = away(p, t);
+    maxA = Math.max(maxA, a); sumA += a;
+    const m = smooth(0, 0.3, a);
+    let [x, y] = position(p, t, a);
+    if (!paused) steer(p, t, dt);
+    const flapPh = t * p.flapF + p.flapP;
+    const flap = 0.3 + 0.7 * (0.5 + 0.5 * Math.cos(flapPh));
+    const fx = 1 - m * (1 - flap);
+    if (!paused) roll(p, x, y, m);
+    if (!paused && dt > 0) { p._vx = p._fx === undefined ? 0 : (x - p._fx) / dt; p._vy = p._fy === undefined ? 0 : (y - p._fy) / dt; }
+    p._fx = x; p._fy = y;
+    y += Math.sin(flapPh) * 2.5 * m * (1 - 0.7 * flowW);   // mantas barely bob
+    p._x = x; p._y = y; p._m = m;
+    const o = i * INST;
+    inst[o] = x; inst[o + 1] = y; inst[o + 2] = wrap(p.heading) * m; inst[o + 3] = m; inst[o + 4] = fx;
+    inst[o + 5] = BSIZE * p.size; inst[o + 6] = p.cell[from].row; inst[o + 7] = p.cell[to].row;
+    inst[o + 8] = p.flapP / 6.3 + flap * 0.35 + t * 0.05;
+    inst[o + 9] = FX.irid ? smooth(0.05, 0.4, m) : 0;
+    inst[o + 10] = m > 0.15 ? 1 : 0;
+    inst[o + 11] = flapPh; inst[o + 12] = p.flapP;
+    inst.set(p.q, o + 13);
+    const hA = p.cell[from], hB = p.cell[to];
+    inst[o + 17] = CX + lerp(hA.hx, hB.hx, b) * S; inst[o + 18] = CY + lerp(hA.hy, hB.hy, b) * S;
+    // Depth of field: each creature lifts toward the camera by its own amount as it flies (0 on the page).
+    const depth = a * p.zf;
+    inst[o + 19] = depth;
+    inst[o + 20] = p._vx || 0; inst[o + 21] = p._vy || 0;   // motion blur
+    if (FX.dof) inst[o + 5] *= 1 + 0.35 * depth;   // and looks a little bigger up close
+  });
+  gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, inst);
+  const flight = sumA / P.length;
+  const solid = 1 - clamp(maxA / 0.015);
+
+  // --- scene (multisampled) ---
+  gl.bindFramebuffer(gl.FRAMEBUFFER, msFbo); gl.viewport(0, 0, PW, PH);
+  gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  drawBackground(paused ? 0 : dt, b);
+  const homeShape = shapes[t < T / 2 ? from : to];
+  const split = FX.dof ? 2 : 0;   // depth of field: lifted creatures go in their own layer
+  drawButterflies({ b, split });   // blended: pieces are opaque, but paper notes' shadows are translucent
+  gl.enable(gl.BLEND);
+  drawBodies({ color: bodyColor(), split });
+  // Crisp shape over the pieces (hides seams). Overlapping tilings need none; shattered glass wants
+  // its cracks visible.
+  solidNow = solid > 0 && !homeShape.layered && !homeShape.cracked ? solid : 0;
+  if (solidNow) drawSolid(solidNow);
+  if (FX.pollen) drawMotes(paused ? 0 : Math.min(dt, 1 / 30));   // motes float in front of everything
+  gl.disable(gl.BLEND);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, msFbo);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, scene.fbo);
+  gl.blitFramebuffer(0, 0, PW, PH, 0, 0, PW, PH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+
+  // --- depth of field: blur map (how far each creature is off the page), then the lens blur ---
+  if (FX.dof) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, cocT.fbo); gl.viewport(0, 0, cocT.w, cocT.h);
+    gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+    drawButterflies({ mode: 2, b });
+    gl.enable(gl.BLEND); drawBodies({ color: [0, 0, 0, 1], coc: 1 }); gl.disable(gl.BLEND);
+    // the lifted creatures, alone on a transparent layer (premultiplied alpha)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fgT.fbo); gl.viewport(0, 0, fgT.w, fgT.h);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    drawButterflies({ b, split: 1 });
+    drawBodies({ color: bodyColor(), split: 1 });
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dofT.fbo); gl.viewport(0, 0, PW, PH);
+    gl.useProgram(dofProg.pr);
+    bindTex(0, scene.tex); bindTex(1, cocT.tex); bindTex(2, fgT.tex);
+    gl.uniform1i(dofProg.u('scene'), 0); gl.uniform1i(dofProg.u('coc'), 1); gl.uniform1i(dofProg.u('fg'), 2);
+    gl.uniform2f(dofProg.u('px'), 1 / PW, 1 / PH);
+    gl.uniform1f(dofProg.u('maxR'), 12 * DPR);
+    gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  // --- motion blur: velocity map, then smear the (depth-of-field'd) scene along it ---
+  let sceneSrc = FX.dof ? dofT : scene;
+  if (FX.motion) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, velT.fbo); gl.viewport(0, 0, velT.w, velT.h);
+    gl.clearColor(0.5, 0.5, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);   // 0.5 = not moving
+    drawButterflies({ mode: 3, b });
+    gl.enable(gl.BLEND); drawBodies({ color: [0, 0, 0, 1], vel: 1 }); gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, motionT.fbo); gl.viewport(0, 0, PW, PH);
+    gl.useProgram(motionProg.pr);
+    bindTex(0, sceneSrc.tex); bindTex(1, velT.tex);
+    gl.uniform1i(motionProg.u('scene'), 0); gl.uniform1i(motionProg.u('vel'), 1);
+    gl.uniform2f(motionProg.u('res'), W, H);
+    gl.uniform1f(motionProg.u('shutter'), 0.05); gl.uniform1f(motionProg.u('reach'), 14);
+    gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    sceneSrc = motionT;
+  }
+
+  // --- ink / heat ---
+  const fluidOn = FX.liquid && FLOAT_OK;
+  const trailsOn = FX.ink || (FX.liquid && !FLOAT_OK);   // no float textures → liquid falls back to trails
+  if ((FX.ink || FX.liquid || FX.shimmer || FX.thermal) && !paused) {   // thermal uses the mask + heat buffer
+    const k = dt * 60;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, mask.fbo); gl.viewport(0, 0, mask.w, mask.h);
+    gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+    drawButterflies({ mode: 1, color: [1, 1, 1, 1], onlyAir: 1, b });
+    const src = trails[cur], dst = trails[1 - cur], pg = feedbackProg;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo); gl.viewport(0, 0, dst.w, dst.h);
+    gl.useProgram(pg.pr);
+    bindTex(0, src.tex); bindTex(1, mask.tex);
+    gl.uniform1i(pg.u('prev'), 0); gl.uniform1i(pg.u('mask'), 1);
+    gl.uniform2f(pg.u('px'), 1 / dst.w, 1 / dst.h);
+    gl.uniform1f(pg.u('time'), fxTime);
+    gl.uniform1f(pg.u('decay'), Math.pow(0.982, k));
+    gl.uniform1f(pg.u('eps'), 0.0008 * k);
+    gl.uniform1f(pg.u('flow'), 0.0009 * k);
+    gl.uniform1f(pg.u('aspect'), W / H);
+    gl.uniform1f(pg.u('thin'), 0.06 * k);
+    gl.uniform1f(pg.u('heatDecay'), Math.pow(0.965, k));
+    gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    cur = 1 - cur;
+    if (fluidOn) {
+      const air = P.filter(q => q._m > 0.15 && q._vx !== undefined);
+      if (splatData.length < air.length * 4) splatData = new Float32Array(P.length * 4);
+      air.forEach((q, i) => splatData.set([q._fx, q._fy, q._vx * fluid.sw / W, -q._vy * fluid.sh / H], i * 4));
+      splatCount = air.length;
+      gl.bindBuffer(gl.ARRAY_BUFFER, splatBuf); gl.bufferData(gl.ARRAY_BUFFER, splatData, gl.DYNAMIC_DRAW);
+      stepFluid(Math.min(dt, 1 / 30));
+    }
+  }
+
+  // --- composite (to the screen, or off-screen first when glowing) ---
+  gl.bindFramebuffer(gl.FRAMEBUFFER, FX.bloom ? finalT.fbo : null); gl.viewport(0, 0, PW, PH);
+  const pg = compositeProg;
+  gl.useProgram(pg.pr);
+  bindTex(0, sceneSrc.tex); bindTex(1, trails[cur].tex);
+  gl.uniform1i(pg.u('scene'), 0); gl.uniform1i(pg.u('trail'), 1);
+  if (fluidOn) { bindTex(2, fluid.dye[0].tex); gl.uniform1i(pg.u('dye'), 2); }
+  bindTex(3, mask.tex); gl.uniform1i(pg.u('airMask'), 3);
+  gl.uniform1f(pg.u('thermalOn'), FX.thermal ? 1 : 0); gl.uniform1f(pg.u('kaleidoOn'), FX.kaleido ? 1 : 0); gl.uniform1f(pg.u('lensOn'), FX.lens ? 1 : 0);
+  gl.uniform1f(pg.u('fluidOn'), fluidOn ? 1 : 0);
+  gl.uniform2f(pg.u('res'), PW, PH);
+  gl.uniform2f(pg.u('tpx'), 1 / trails[cur].w, 1 / trails[cur].h);
+  gl.uniform1f(pg.u('time'), fxTime); gl.uniform1f(pg.u('aspect'), W / H); gl.uniform1f(pg.u('flight'), flight);
+  gl.uniform1f(pg.u('inkOn'), trailsOn ? 1 : 0); gl.uniform1f(pg.u('shimOn'), FX.shimmer ? 1 : 0);
+  gl.uniform1f(pg.u('printOn'), FX.print ? 1 : 0); gl.uniform1f(pg.u('chromaOn'), FX.chroma ? 1 : 0);
+  gl.uniform1f(pg.u('grainOn'), FX.grain ? 1 : 0);
+  gl.uniform1f(pg.u('hatchOn'), FX.hatch ? 1 : 0); gl.uniform1f(pg.u('hatchScale'), DPR);
+  gl.uniform1f(pg.u('ditherOn'), FX.dither ? 1 : 0); gl.uniform1f(pg.u('dotSize'), Math.max(1, Math.round(DPR)));
+  gl.uniform1f(pg.u('pixelOn'), FX.pixel ? 1 : 0); gl.uniform1f(pg.u('pixelSize'), Math.max(2, Math.round(3 * DPR)));
+  gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+  // --- glow: extract bright parts, blur down the chain, back up (accumulating), add to the frame ---
+  if (FX.bloom) {
+    const pass = (pg, src, dst) => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, dst ? dst.fbo : null);
+      gl.viewport(0, 0, dst ? dst.w : PW, dst ? dst.h : PH);
+      gl.useProgram(pg.pr); bindTex(0, src.tex); gl.uniform1i(pg.u('src'), 0);
+      gl.uniform2f(pg.u('px'), 1 / src.w, 1 / src.h);
+      gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    };
+    const gm = glowWhite();
+    if (gm) {   // glow mask: the creatures, white
+      gl.bindFramebuffer(gl.FRAMEBUFFER, glowMask.fbo); gl.viewport(0, 0, glowMask.w, glowMask.h);
+      gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+      drawButterflies({ mode: 4, b });
+      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      drawBodies({ color: [1, 1, 1, 1], flat: 1 });
+      if (solidNow) drawSolid(solidNow);
+      gl.disable(gl.BLEND);
+    }
+    bindTex(1, glowMask.tex);
+    gl.useProgram(bloomPre.pr); gl.uniform1i(bloomPre.u('gmask'), 1); gl.uniform1f(bloomPre.u('u_gm'), gm ? 1 : 0);
+    pass(bloomPre, { tex: finalT.tex, w: PW, h: PH }, bloomLv[0]);
+    for (let i = 0; i < bloomLv.length - 1; i++) pass(bloomDown, bloomLv[i], bloomLv[i + 1]);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+    for (let i = bloomLv.length - 1; i > 0; i--) pass(bloomUp, bloomLv[i], bloomLv[i - 1]);
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, PW, PH);
+    gl.useProgram(bloomFinal.pr);
+    bindTex(0, finalT.tex); bindTex(1, bloomLv[0].tex); bindTex(2, bloomLv[2].tex); bindTex(3, glowMask.tex);
+    gl.uniform1i(bloomFinal.u('gmask'), 3); gl.uniform1f(bloomFinal.u('u_gm'), gm ? 1 : 0);
+    gl.uniform1i(bloomFinal.u('frame'), 0); gl.uniform1i(bloomFinal.u('glow'), 1); gl.uniform1i(bloomFinal.u('wide'), 2);
+    gl.uniform1f(bloomFinal.u('k'), 0.32); gl.uniform1f(bloomFinal.u('u_lit'), 3);
+    gl.uniform1f(bloomFinal.u('u_time'), fxTime); gl.uniform1f(bloomFinal.u('u_dpr'), DPR);
+    gl.bindVertexArray(quadVAO); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  // A switch requested mid-flight: once everyone has landed, take off toward the new shape.
+  if (!paused && target !== to && t > SWAP_END && maxA === 0) { from = to; to = target; t = LAUNCH; loopN++; updateHint(); }
+}
+
+function frame(now) {
+  tickFps(now, now - last);
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  step(dt);
+  requestAnimationFrame(frame);
+}
+
+// Debug: ?t=5 freezes at that time (add &play to keep running); ?shape=1 starts on the QR code;
+// ?to=qr lands on it; ?tiling=voronoi|sunflower|gradient|shards|rings|petals|notes; ?menu=1; ?creature=bird|fish|manta|eye|eight; ?fx=none or ?fx=ink,liquid,pollen,irid|galaxy|paper,shimmer,dof,print,chroma,grain,pixel,dither,hatch,thermal,kaleido,lens,bloom,motion; ?bg=...; ?fps=1.
+// ?text=HELLO sets the text; ?shape= / ?to= take square|circle|qr|text|clock (or the old 0 = square, 1 = QR); ?tiling=voronoi.
+const selFromParam = v => ({ square: 0, '0': 0, circle: 1, qr: 2, '1': 2, text: 3, clock: 4, moon: 5, emoji: 6 })[v] ?? 0;
+from = to = target = shapeIndex(params.has('shape') ? selFromParam(params.get('shape')) : 0, tiling);
+if (params.has('to')) to = target = shapeIndex(selFromParam(params.get('to')), tiling);
+updateHint();
+if (params.has('menu')) setMenu(true);
+if (params.has('t')) {
+  paused = true;
+  setTimeout(() => {
+    const qt = +params.get('t'), t0 = Math.max(0, qt - 2);
+    for (let tt = 0; tt < t0; tt += 1 / 60) P.forEach(p => steer(p, tt, 1 / 60));
+    t = t0; paused = false;
+    while (t < qt - 1e-6) step(1 / 60);
+    paused = !params.has('play');
+  }, 300);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

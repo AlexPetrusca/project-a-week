@@ -1,0 +1,2691 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Eye Lines</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #f2ede4; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: grab; touch-action: none; }
+  canvas.drag { cursor: grabbing; }
+  #hint { position: fixed; right: 14px; bottom: 12px; font: 12px/1.3 ui-sans-serif, system-ui, sans-serif;
+          color: #0006; user-select: none; pointer-events: none; }
+  #fps {
+    position: fixed; top: 12px; right: 12px; padding: 4px 8px; border-radius: 6px;
+    background: #000a; color: #fff; font: 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+    pointer-events: none; user-select: none; z-index: 2; white-space: pre;
+  }
+  #fps[hidden] { display: none; }
+  #menuBtn {
+    position: fixed; bottom: 14px; left: 14px; width: 36px; height: 36px; padding: 0;
+    border: 1px solid #0002; border-radius: 10px; background: #fffc; color: #111;
+    display: grid; place-items: center; cursor: pointer; backdrop-filter: blur(6px);
+  }
+  #menuBtn:hover, #menuBtn[aria-expanded="true"] { background: #fff; border-color: #0004; }
+  #menuBtn svg { width: 18px; height: 18px; }
+  #menu {
+    position: fixed; bottom: 58px; left: 14px; width: 330px; max-width: calc(100vw - 28px); box-sizing: border-box; padding: 12px;
+    background: #fffffff2; border: 1px solid #0002; border-radius: 12px;
+    box-shadow: 0 8px 24px #0002; font: 13px/1.4 system-ui, sans-serif; color: #111;
+    max-height: calc(100vh - 72px); overflow-y: auto;
+  }
+  #menu[hidden] { display: none; }
+  .row { display: flex; flex-direction: column; gap: 6px; }
+  .row + .row { margin-top: 12px; }
+  .row > label { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: #0008; }
+  .seg { display: flex; flex-wrap: wrap; background: #0000000d; border-radius: 8px; padding: 2px; }
+  .seg button {
+    flex: 1; border: 0; background: none; padding: 6px 8px; border-radius: 6px; white-space: nowrap;
+    font: inherit; color: #0009; cursor: pointer;
+  }
+  .seg button { box-sizing: border-box; }
+  #exprSeg button { flex: 1 1 25%; }   /* 2 rows of 4 */
+  #styleSeg button, #fxSeg button { flex: 1 1 33%; }  /* 3 on top, 2 below */
+  .seg button[aria-pressed="true"] { background: #fff; color: #111; box-shadow: 0 1px 3px #0002; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="fps" hidden></div>
+<div id="hint">drag: orbit · double-click: reset view · space: blink</div>
+<button id="menuBtn" aria-label="Settings" aria-expanded="false" aria-controls="menu">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+    <path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>
+  </svg>
+</button>
+<div id="menu" hidden>
+  <div class="row">
+    <label>Animation</label>
+    <div class="seg" id="animSeg"></div>
+  </div>
+  <div class="row">
+    <label>Reactive</label>
+    <div class="seg" id="reactSeg"></div>
+  </div>
+  <div class="row">
+    <label>Style</label>
+    <div class="seg" id="styleSeg"></div>
+  </div>
+  <div class="row">
+    <label>Hand-drawn wobble</label>
+    <div class="seg" id="wobSeg"></div>
+  </div>
+  <div class="row">
+    <label>Eyebrow</label>
+    <div class="seg" id="browSeg"></div>
+  </div>
+  <div class="row">
+    <label>Effects</label>
+    <div class="seg" id="fxSeg"></div>
+  </div>
+  <div class="row">
+    <label>Eye</label>
+    <div class="seg" id="eyeSeg"></div>
+  </div>
+  <div class="row">
+    <label>Expression</label>
+    <div class="seg" id="exprSeg"></div>
+  </div>
+  <div class="row">
+    <label>Display</label>
+    <div class="seg"><button id="fpsBtn" aria-pressed="false">FPS counter</button></div>
+  </div>
+</div>
+<script>
+'use strict';
+// ─── Line-art eye rendered from a small 3D model ───────────────────────────────
+// Model: a unit eyeball (iris/pupil lines on its surface) under an ellipsoidal
+// "skin" surface. The upper and lower lids are patches of that skin bounded by
+// the lid margins; they are drawn depth-only, so they hide whatever part of the
+// eyeball they cover. Only lines are visible: lid margins, crease, lashes, iris.
+
+const cv = document.getElementById('c');
+const gl = cv.getContext('webgl2', { antialias: true, alpha: false, depth: true });
+const params = new URLSearchParams(location.search);
+
+const D = Math.PI / 180;
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const mix = (a, b, t) => a + (b - a) * t;
+const sstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const scl = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const nrm = a => scl(a, 1 / Math.hypot(a[0], a[1], a[2]));
+let seed = 20261203;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+// ─── Skin surface (ellipsoid around the eyeball) ───────────────────────────────
+// Eye shape presets. Every expression drives the same abstract controls, so any
+// shape here works with all of them. "Aricita" was fitted to a reference photo:
+// lid-edge landmarks were marked, then these numbers solved for (mean error ~4 px).
+const EYES = {
+  classic: {
+    name: 'Classic',
+    RX: 1.3, RY: 1.1, RZ: 1.06, SX: 0,           // skin surface radii and sideways offset
+    TH_IN: -58, TH_OUT: 62, PH_IN: -4, PH_OUT: 5,  // corners (deg): inner/outer azimuth, elevation
+    UP_H: 19.5, UP_PK: 0.42, UP_P: 1.0,            // upper lid: arch height, peak position, fullness
+    LO_D: 20.5, LO_PK: 0.58, LO_P: 1.15,           // lower lid: depth, low point, fullness
+    CREASE_G: 12, CREASE_A: 1,
+    catch: [[0.105, 0.134, 0.055]],
+    iris: [0.6, 0.86, 0.87],                       // iris colour (marker style)                // catchlights: x, y on the cornea, radius
+    // brow: inner/outer x, height, arch height and where it peaks, tail drop, wrap, thickness head→tail
+    brow: { x0: -1.25, x1: 1.5, y: 0.95, arch: 0.24, peak: 0.62, drop: 0.1, z: 1.08, wrap: 0.2, th: [0.15, 0.04], hairs: 260 },
+    upper: { n: 96, u0: 0.05, base: 0.13, gain: 0.25, at: 0.82, tail: 0.08, curl: [1.1, 0.4], sweep: [0.45, 1.5],
+             droop: 0, clump: 0, w: 2.3, a: 0.92 },
+    lower: { n: 26, u0: 0.22, u1: 0.98, base: 0.035, gain: 0.07, at: 0.95, w: 1.2, a: 0.8, down: 0.55 },
+  },
+  aricita: {
+    name: 'Aricita',
+    // (her gaze in the photo — ~22° to the side — was fitted separately and left out)
+    RX: 1.335, RY: 1.25, RZ: 1.06, SX: 0,
+    TH_IN: -58.18, TH_OUT: 61.96, PH_IN: -7.18, PH_OUT: -9.66,
+    UP_H: 21.44, UP_PK: 0.32, UP_P: 1.074,
+    LO_D: 8.93, LO_PK: 0.505, LO_P: 1.167,
+    CREASE_G: 13, CREASE_A: 0.55,
+    catch: [[-0.16, 0.03, 0.04], [-0.005, -0.06, 0.032]],
+    iris: [0.36, 0.22, 0.2],
+    // dramatic false lashes: dense, long, clumped, swept out and drooping past the outer corner
+    // brow hidden under paint in the photo: a guess that suits the heavier lid — higher, more lifted arch
+    brow: { x0: -1.2, x1: 1.45, y: 0.93, arch: 0.3, peak: 0.66, drop: 0.16, z: 1.08, wrap: 0.21, th: [0.13, 0.035], hairs: 260 },
+    upper: { n: 150, u0: 0.1, base: 0.2, gain: 0.32, at: 0.7, tail: 0.1, curl: [0.75, 0.35], sweep: [0.4, 1.5],
+             droop: 0.75, clump: 6, w: 2.6, a: 0.95 },
+    lower: { n: 44, u0: 0.16, u1: 0.84, base: 0.08, gain: 0.11, at: 0.7, w: 0.85, a: 0.55, down: 0.75 },
+  },
+};
+let RX, RY, RZ, SX, TH_IN, TH_OUT, PH_IN, PH_OUT, UP_H, UP_PK, UP_P, LO_D, LO_PK, LO_P, CREASE_G, CREASE_A, EYE;
+const thAt = u => mix(TH_IN, TH_OUT, u);     // u: 0 inner corner → 1 outer corner
+const cornerPh = u => mix(PH_IN, PH_OUT, clamp(u, 0, 1));
+const warp = (u, pk) => Math.pow(u, Math.log(0.5) / Math.log(pk));
+const bump = (u, pk, p) => (u <= 0 || u >= 1) ? 0 : Math.pow(Math.sin(Math.PI * warp(u, pk)), p);
+
+// Live state, written every frame by the behaviour model further down.
+let SM = 0;            // eye smile: lower lid pushes up into a crescent, cheek folds deepen
+let SQ = 0;            // squint: upper lid lowers, lower lid tenses
+let GX = 0, GY = 0;    // where the eye is looking (yaw/pitch, radians); the lids follow it
+let LT = 0;            // lid tone: tiny involuntary lid movement
+let LO = 1;            // upper lid openness (heavy / sleepy lids < 1)
+let SAD = 0;           // sad lid shape: outer upper lid droops, inner lifts
+let ANG = 0;           // angry: upper lid presses down from the inner side, lower lid tenses up, brows knit
+let WIDE = 0;          // startled: upper lid pulled up
+let WET = 0, QV = 0;   // watery eyes, lower-lid quiver
+let SPARK = 0;         // sparkly highlights (cute)
+const eyeH = () => (UP_H + LO_D) / 40;   // how tall this eye's opening is, relative to Classic
+// (angry slides the lid's high point toward the outer corner, so the lid slants down toward the nose like the brows)
+const upPk = () => clamp(UP_PK + GX * 0.5 + Math.min(1, Math.max(0, ANG)) * (0.58 - UP_PK), UP_PK - 0.12, Math.max(UP_PK + 0.14, 0.6));
+const loPk = () => clamp(LO_PK + GX * 0.4, LO_PK - 0.13, LO_PK + 0.12);
+const upOpen = u => cornerPh(u) + ((UP_H + 0.5 * SM - 5 * SQ + 7 * WIDE) * D + GY * 0.75 + LT) * bump(u, upPk(), UP_P)
+  + SAD * D * (3.5 * bump(u, 0.22, 1.2) - 7 * bump(u, 0.72, 1.1)) - ANG * D * (8 * bump(u, 0.28, 1.1) + 2.5 * bump(u, 0.62, 1)) * eyeH() ** 2
+  - Math.pow(Math.max(ANG, 0), 1.6) * 6 * D * bump(u, 0.45, 0.8) * eyeH() ** 3
+  + Math.max(ANG, 0) * 3 * D * bump(u, 0.78, 1.2);   // …and the outer part holds up, for the angry slant   // the angrier, the lower the lid bears down (near the pupil at full rage)
+const loOpen = u => cornerPh(u) + (-(LO_D - (LO_D + 2.5) * SM - 2.5 * SQ - 2.5 * SAD + 2 * WIDE - 3.5 * ANG * eyeH()) * D + GY * 0.3 + QV) * bump(u, loPk(), LO_P);
+// closing: the lower lid rises a little — more when smiling, where a blink becomes a squeeze
+const loAt = (u, o) => loOpen(u) + (1 - o) * (2.2 + 3 * Math.max(0, SM)) * D * bump(u, 0.55, 1);
+const upAt = (u, o) => { const lo = loAt(u, o); return mix(lo - 0.3 * D, Math.max(upOpen(u), lo + 2.5 * D * bump(u, 0.5, 1)), o * LO); };
+const creaseOpen = u => upOpen(u) + CREASE_G * D * bump(u, 0.5, 0.7);
+
+function surf(th, ph, s = 1) {
+  const c = Math.cos(ph);
+  return [SX + s * RX * Math.sin(th) * c, s * RY * Math.sin(ph), s * RZ * Math.cos(th) * c];
+}
+function frameAt(th, ph) {
+  const p = surf(th, ph);
+  return {
+    p,
+    n: nrm([(p[0] - SX) / (RX * RX), p[1] / (RY * RY), p[2] / (RZ * RZ)]),
+    up: nrm(sub(surf(th, ph + 1e-3), surf(th, ph - 1e-3))),
+    al: nrm(sub(surf(th + 1e-3, ph), surf(th - 1e-3, ph))),
+  };
+}
+
+// ─── Eyelashes (generated per preset; fixed per-lash randomness) ────────────────
+let UPPER_LASHES = [], LOWER_LASHES = [];
+function buildLashes(U, Lw) {
+  let r = 7;
+  const rand = () => (r = (r * 16807) % 2147483647) / 2147483647;
+  UPPER_LASHES = [];
+  for (let i = 0; i < U.n; i++) {
+    const f = i / (U.n - 1);
+    const u = clamp(U.u0 + (0.995 - U.u0) * Math.pow(f, 0.9) + (rand() - 0.5) * 0.008, 0.03, 0.995);
+    const droop = U.droop * sstep(0.72, 1, u);   // outer lashes bend down instead of curling up
+    // clumps: groups of lashes whose tips pull together (false-lash spikes)
+    const uc = U.clump ? (Math.floor(i / U.clump) + 0.5) * U.clump / (U.n - 1) * (0.995 - U.u0) + U.u0 : u;
+    UPPER_LASHES.push({
+      u,
+      L: (U.base + U.gain * sstep(0.02, U.at, u) - U.tail * sstep(0.9, 1, u)) * (0.75 + 0.45 * rand()),
+      curl: U.curl[0] + U.curl[1] * rand() - droop,
+      sweep: (u - U.sweep[0]) * U.sweep[1] + (rand() - 0.5) * 0.15,
+      cl: (uc - u) * 2.2,
+      row: i % 2,
+      w: 0.8 + 0.4 * rand(),
+    });
+  }
+  LOWER_LASHES = [];
+  for (let i = 0; i < Lw.n; i++) {
+    const f = i / (Lw.n - 1);
+    const u = clamp(Lw.u0 + (Lw.u1 - Lw.u0) * f + (rand() - 0.5) * 0.012, 0.1, 0.99);
+    LOWER_LASHES.push({
+      u,
+      L: (Lw.base + Lw.gain * sstep(0.25, Lw.at, u)) * (0.6 + 0.6 * rand()),
+      sweep: (u - 0.5) * 0.7 + (rand() - 0.5) * 0.15,
+      w: 0.7 + 0.5 * rand(),
+    });
+  }
+}
+function applyEye(id) {
+  EYE = EYES[id] || EYES.classic;
+  ({ RX, RY, RZ, SX, UP_H, UP_PK, UP_P, LO_D, LO_PK, LO_P, CREASE_G, CREASE_A } = EYE);
+  [TH_IN, TH_OUT, PH_IN, PH_OUT] = [EYE.TH_IN, EYE.TH_OUT, EYE.PH_IN, EYE.PH_OUT].map(v => v * D);
+  buildLashes(EYE.upper, EYE.lower);
+  buildBrowHairs();
+  CATCH = EYE.catch.map(([x, y, r]) => ({ dir: nrm([x, y, Math.sqrt(1 - x * x - y * y)]), r }));
+}
+
+// ─── Iris: stored as (angle from gaze axis, angle around it) so the eyeball can
+// rotate and the pupil can dilate every frame ─────────────────────────────────
+const IR = Math.asin(0.44), PR0 = Math.asin(0.165);
+const sph = (a, b) => { const s = Math.sin(a); return [s * Math.cos(b), s * Math.sin(b), Math.cos(a)]; };
+let CATCH = [];   // catchlights (corneal reflections), set by the eye preset
+const tap = (e0, e1, m = 0.25) => s => m + (1 - m) * Math.min(1, s / e0, (1 - s) / e1);
+const flat = () => 1;
+
+const IRIS = [];
+function ringAB(aFn, n) { const r = []; for (let i = 0; i <= n; i++) { const b = i / n * 2 * Math.PI; r.push([aFn(b), b]); } return r; }
+IRIS.push({ ab: ringAB(() => IR, 160), w: 2.3, a: 0.95, prof: flat, closed: true });
+IRIS.push({ ab: ringAB(() => IR * 0.94, 160), w: 0.8, a: 0.3, prof: flat, closed: true });
+IRIS.push({ ab: ringAB(() => PR0, 90), w: 2.0, a: 1, prof: flat, closed: true });
+const COL = PR0 + (IR - PR0) * 0.33;
+IRIS.push({ ab: ringAB(b => COL + 0.012 * Math.sin(9 * b) + 0.006 * Math.sin(23 * b + 1), 180), w: 1.0, a: 0.55, prof: flat, closed: true });
+for (let i = 0, N = 88; i < N; i++) {
+  const b0 = (i + rnd() * 0.8) / N * 2 * Math.PI;
+  const a0 = i % 2 ? PR0 * 1.1 : COL + 0.01;
+  const a1 = IR * (0.72 + 0.23 * rnd());
+  const ph = rnd() * 6, amp = 0.03 + 0.04 * rnd(), ab = [];
+  for (let k = 0; k <= 9; k++) { const s = k / 9; ab.push([mix(a0, a1, s), b0 + amp * Math.sin(s * Math.PI * 1.6 + ph)]); }
+  IRIS.push({ ab, w: 0.75, a: 0.42, prof: tap(0.25, 0.3, 0.2), closed: false });
+}
+// rotate a vector from eye space (looking +z) to where the eye looks
+function look(v, gx, gy) {
+  const cy = Math.cos(gy), sy = Math.sin(gy), cx = Math.cos(gx), sx = Math.sin(gx);
+  const y = v[1] * cy + v[2] * sy, z = -v[1] * sy + v[2] * cy;
+  return [v[0] * cx + z * sx, y, -v[0] * sx + z * cx];
+}
+
+// ─── GL programs ──────────────────────────────────────────────────────────────
+function prog(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}; const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const nm = gl.getActiveUniform(p, i).name; u[nm] = gl.getUniformLocation(p, nm); }
+  return { p, u };
+}
+
+// Screen-space ribbons: each polyline point becomes two vertices pushed apart
+// along the projected normal by the stroke width (in device pixels).
+const lineProg = prog(`#version 300 es
+in vec3 a_p, a_q, a_r; in float a_s, a_w, a_a;
+uniform mat4 u_v, u_pr; uniform vec2 u_res; uniform float u_bias;
+out float v_e, v_hw, v_a;
+vec4 clip(vec3 p) { vec4 v = u_v * vec4(p, 1.); v.z += u_bias; return u_pr * v; }
+void main() {
+  vec4 c = clip(a_p), cp = clip(a_q), cn = clip(a_r);
+  vec2 h = u_res * .5;
+  vec2 d = cn.xy / cn.w * h - cp.xy / cp.w * h;
+  d = length(d) > 1e-5 ? normalize(d) : vec2(1, 0);
+  float hw = max(a_w, 1.) * .5 + 1.;
+  c.xy += vec2(-d.y, d.x) * a_s * hw / h * c.w;
+  v_e = a_s; v_hw = hw; v_a = a_a * min(a_w, 1.);
+  gl_Position = c;
+}`, `#version 300 es
+precision highp float;
+in float v_e, v_hw, v_a; uniform vec3 u_col; out vec4 o;
+void main() {
+  float cov = clamp(v_hw - .5 - abs(v_e) * v_hw, 0., 1.);
+  o = vec4(u_col, cov * v_a);
+}`);
+
+const depthProg = prog(`#version 300 es
+in vec3 a_p; uniform mat4 u_v, u_pr;
+void main() { gl_Position = u_pr * u_v * vec4(a_p, 1.); }`, `#version 300 es
+precision mediump float; out vec4 o; void main() { o = vec4(0); }`);
+
+// line buffers
+const STRIDE = 12;
+let lv = new Float32Array(STRIDE * 2 * 8192), li = new Uint32Array(6 * 8192), nv = 0, ni = 0;
+const lineVAO = gl.createVertexArray(), lineVBO = gl.createBuffer(), lineIBO = gl.createBuffer();
+gl.bindVertexArray(lineVAO);
+gl.bindBuffer(gl.ARRAY_BUFFER, lineVBO);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, lineIBO);
+[['a_p', 3, 0], ['a_q', 3, 3], ['a_r', 3, 6], ['a_s', 1, 9], ['a_w', 1, 10], ['a_a', 1, 11]].forEach(([n, sz, off]) => {
+  const loc = gl.getAttribLocation(lineProg.p, n);
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, sz, gl.FLOAT, false, STRIDE * 4, off * 4);
+});
+gl.bindVertexArray(null);
+
+let pxScale = 1;
+// Hand-drawn wobble: every line is "redrawn" ~12 times a second with its own random
+// imperfections — a slight shift, plus bends along its length — so lines shake
+// independently like hand-drawn animation. Offsets are in screen pixels.
+const MARKER_WOB = { off: 0, subtle: 2.2, strong: 4.8 };
+const WB = { amp: 0, step: 0, seed: 0, jit: 1, line: 0, right: [1, 0, 0], up: [0, 1, 0], wpp: 0.001 };
+const hash = (a, b) => { const x = Math.sin(a * 12.9898 + b * 78.233) * 43758.5453; return x - Math.floor(x); };
+function wobbleLine(pts, closed) {
+  const id = WB.line++, st = WB.step, n = pts.length;
+  const H = k => hash(id * 7.13 + k, st * 3.71 + k * 1.37);
+  const sx = (H(1) - 0.5) * 1.2, sy = (H(2) - 0.5) * 1.2;             // whole-line shift
+  const p1 = H(3) * 6.28, p2 = H(4) * 6.28, p3 = H(5) * 6.28, p4 = H(6) * 6.28;
+  const a1 = 0.6 + 0.6 * H(7), a2 = 0.6 + 0.6 * H(8);
+  // bend frequency: per unit of length for open lines, whole cycles for loops (no seam)
+  let len = 0; const cum = [0];
+  for (let i = 1; i < n; i++) { len += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1], pts[i][2] - pts[i - 1][2]); cum.push(len); }
+  // small loops (highlights, tear drop) shake less, or they'd turn into blobs
+  const A = WB.amp * WB.wpp * (closed ? clamp(len / WB.wpp / 260, 0.25, 1) : 1), out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = closed ? cum[i] / (len || 1) * 6.2832 : cum[i] * 5.5;
+    const f1 = closed ? 2 : 1, f2 = closed ? 3 : 1.7, f3 = closed ? 5 : 3.9;
+    const ox = sx + a1 * 0.5 * Math.sin(t * f1 + p1) + 0.22 * Math.sin(t * f3 + p3);
+    const oy = sy + a2 * 0.5 * Math.sin(t * f2 + p2) + 0.22 * Math.sin(t * f3 * 1.1 + p4);
+    const p = pts[i];
+    out[i] = [p[0] + (WB.right[0] * ox + WB.up[0] * oy) * A, p[1] + (WB.right[1] * ox + WB.up[1] * oy) * A, p[2] + (WB.right[2] * ox + WB.up[2] * oy) * A];
+  }
+  return out;
+}
+// Draw-on: lines draw themselves in stroke by stroke (and erase in reverse).
+// DRAW.p runs 0 → 1; each group of lines owns a slice of that timeline, like an
+// artist's order: lid edges, iris, crease, then the lashes one by one.
+const STAGES = {
+  lidUp: [0, 0.16, 0], lidLo: [0.06, 0.16, 0], extra: [0.16, 0.12, 0.1], ring: [0.2, 0.14, 0.06],
+  fibre: [0.3, 0.06, 0.2], crease: [0.3, 0.16, 0], glint: [0.46, 0.06, 0.05], lashLo: [0.45, 0.06, 0.15],
+  lashUp: [0.5, 0.08, 0.36], tear: [0.6, 0.1, 0], brow: [0.12, 0.18, 0.08], browHair: [0.1, 0.05, 0.4],
+};   // [start, duration, spread across the group's lines]
+const DRAW = { p: 1, from: 1, to: 1, t0: 0, dur: 1, done: null };
+let GRP = null; const GC = {}, GCP = {};
+function drawTo(to, dur, done) { Object.assign(DRAW, { from: DRAW.p, to, t0: now, dur, done }); }
+function stepDraw() {
+  if (DRAW.p !== DRAW.to) {
+    const k = clamp((now - DRAW.t0) / DRAW.dur, 0, 1), e = k * k * (3 - 2 * k);
+    DRAW.p = k >= 1 ? DRAW.to : mix(DRAW.from, DRAW.to, e);
+  }
+  if (DRAW.p === DRAW.to && DRAW.done) { const d = DRAW.done; DRAW.done = null; d(); }
+}
+function revealOf() {   // how much of the current line is drawn (0..1)
+  const g = STAGES[GRP], i = GC[GRP] = (GC[GRP] || 0) + 1, n = Math.max(1, (GCP[GRP] || 1) - 1);
+  return clamp((DRAW.p - g[0] - g[2] * (i - 1) / n) / g[1], 0, 1);
+}
+function truncate(pts, r) {
+  const cum = [0];
+  for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1], pts[i][2] - pts[i - 1][2]));
+  const L = cum[cum.length - 1] * r, out = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    if (cum[i] < L) { out.push(pts[i]); continue; }
+    const f = (L - cum[i - 1]) / (cum[i] - cum[i - 1] || 1), a = pts[i - 1], b = pts[i];
+    out.push([mix(a[0], b[0], f), mix(a[1], b[1], f), mix(a[2], b[2], f)]);
+    break;
+  }
+  return out;
+}
+const PAINTW = { lidUp: 1.35, lidLo: 1, lashUp: 1.3, lashLo: 0.9, tear: 1 };   // face paint: which line groups draw, and how heavy
+function pushLine(pts, w, a, prof = flat, closed = false) {
+  if (pts.length < 2 || a <= 0.003) return;
+  if (GRP && DRAW.p < 1) {
+    const r = revealOf();
+    if (r <= 0) return;
+    if (r < 1) { pts = truncate(pts, r); closed = false; const p0 = prof; prof = s => p0(s * r); if (pts.length < 2) return; }
+  }
+  if (STYLE === 'paint' && GRP) { const m = PAINTW[GRP]; if (!m) return; w *= m; }
+  if (STYLE === 'marker' && GRP) { for (const pc of markerize(pts, w, a, prof, closed)) emitLine(...pc); return; }
+  if (isCel() && GRP) { for (const pc of animeize(pts, w, a, prof, closed)) emitLine(...pc); return; }
+  emitLine(pts, w, a, prof, closed);
+}
+// Anime: lines never move — instead each redraw is inked with a slightly different hand:
+// pen pressure swelling and thinning along the stroke, and the taper landing differently.
+function roughLine(pts) {
+  const id = WB.line++, J = WB.jit, H = k => hash(id * 5.71 + k, WB.seed * 2.93 + k * 1.91);
+  const p1 = H(1) * 6.28, p2 = H(2) * 6.28, p3 = H(3) * 6.28, p4 = H(4) * 6.28, n = pts.length, wm = [];
+  let c = 0;
+  for (let i = 0; i < n; i++) {
+    if (i) c += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1], pts[i][2] - pts[i - 1][2]) / WB.wpp;
+    const f = i / (n - 1);
+    wm.push(Math.max(0.3, 1 + J * (0.13 * Math.sin(c / 110 * 6.28 + p1) + 0.07 * Math.sin(c / 45 * 6.28 + p2)   // pressure
+      + 0.12 * (H(5) - 0.5) - 0.18 * H(6) * sstep(0.75, 1, f) * (p3 > 3.14 ? 1 : 0) - 0.18 * H(7) * sstep(0.25, 0, f) * (p4 > 3.14 ? 1 : 0))));
+  }
+  return [pts, wm];
+}
+function emitLine(pts, w, a, prof = flat, closed = false) {
+  if (pts.length < 2) return;
+  let wm = null;
+  if (isCel()) { if (WB.jit) [pts, wm] = roughLine(pts); }
+  else if (WB.amp > 0) pts = wobbleLine(pts, closed);
+  const n = pts.length;
+  if ((nv + 2 * n) * STRIDE > lv.length) { const g = new Float32Array(lv.length * 2); g.set(lv); lv = g; }
+  if (ni + 6 * n > li.length) { const g = new Uint32Array(li.length * 2); g.set(li); li = g; }
+  const v0 = nv;
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    const q = i > 0 ? pts[i - 1] : (closed ? pts[n - 2] : p);
+    const r = i < n - 1 ? pts[i + 1] : (closed ? pts[1] : p);
+    const ww = w * prof(i / (n - 1)) * pxScale * (wm ? wm[i] : 1);
+    for (const s of [-1, 1]) {
+      const o = nv * STRIDE;
+      lv[o] = p[0]; lv[o + 1] = p[1]; lv[o + 2] = p[2];
+      lv[o + 3] = q[0]; lv[o + 4] = q[1]; lv[o + 5] = q[2];
+      lv[o + 6] = r[0]; lv[o + 7] = r[1]; lv[o + 8] = r[2];
+      lv[o + 9] = s; lv[o + 10] = ww; lv[o + 11] = a;
+      nv++;
+    }
+    if (i < n - 1) {
+      const k = v0 + 2 * i;
+      li[ni++] = k; li[ni++] = k + 1; li[ni++] = k + 2;
+      li[ni++] = k + 1; li[ni++] = k + 3; li[ni++] = k + 2;
+    }
+  }
+}
+
+// depth-only meshes: eyeball + two lids
+function meshVAO(maxVerts, idx) {
+  const vao = gl.createVertexArray(), vbo = gl.createBuffer(), ibo = gl.createBuffer();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, maxVerts * 12, gl.DYNAMIC_DRAW);
+  const loc = gl.getAttribLocation(depthProg.p, 'a_p');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 12, 0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  return { vao, vbo, count: idx.length };
+}
+function gridIdx(cols, rows) {
+  const a = [];
+  for (let i = 0; i < cols; i++) for (let j = 0; j < rows; j++) {
+    const k = i * (rows + 1) + j, k2 = k + rows + 1;
+    a.push(k, k2, k + 1, k + 1, k2, k2 + 1);
+  }
+  return new Uint32Array(a);
+}
+const BU = 48, BV = 24;
+const ball = meshVAO((BU + 1) * (BV + 1), gridIdx(BU, BV));
+{
+  const pos = new Float32Array((BU + 1) * (BV + 1) * 3); let k = 0;
+  for (let i = 0; i <= BU; i++) for (let j = 0; j <= BV; j++) {
+    const th = i / BU * 2 * Math.PI, ph = (j / BV - 0.5) * Math.PI, r = 0.995;
+    pos[k++] = r * Math.sin(th) * Math.cos(ph); pos[k++] = r * Math.sin(ph); pos[k++] = r * Math.cos(th) * Math.cos(ph);
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, ball.vbo); gl.bufferSubData(gl.ARRAY_BUFFER, 0, pos);
+}
+const LU = 160, LR = 40;   // the lid patches wrap the whole way round, so the eyeball is fully enclosed
+const lidIdx = gridIdx(LU, LR);
+const lids = [meshVAO((LU + 1) * (LR + 1), lidIdx), meshVAO((LU + 1) * (LR + 1), lidIdx)];
+const lidPos = new Float32Array((LU + 1) * (LR + 1) * 3);
+function updateLid(mesh, upper, o) {
+  let k = 0;
+  for (let i = 0; i <= LU; i++) {
+    const u = -1.01 + 3.02 * i / LU, th = thAt(u);   // a full 360° (u spans 3 lid-widths of 120°)
+    const m = upper ? upAt(u, o) : loAt(u, o), end = (upper ? 90 : -90) * D;
+    for (let j = 0; j <= LR; j++) {
+      const p = surf(th, mix(m, end, Math.pow(j / LR, 1.6)));
+      lidPos[k++] = p[0]; lidPos[k++] = p[1]; lidPos[k++] = p[2];
+    }
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.vbo); gl.bufferSubData(gl.ARRAY_BUFFER, 0, lidPos);
+}
+
+// ─── Marker style ─────────────────────────────────────────────────────────────
+// A loose felt-tip / marker look: chunky broken black strokes, flat colour fills
+// painted slightly out of register and pastel marker dabs around the eye, all
+// repainted ~10 times a second.
+let STYLE = 'ink';
+const isCel = () => STYLE === 'anime' || STYLE === 'pewds' || STYLE === 'sharingan';   // the cel-shaded styles share everything but the iris
+const PAL = {
+  violet: [0.66, 0.6, 0.93], lav: [0.78, 0.72, 0.95], red: [0.89, 0.17, 0.22], pink: [0.95, 0.56, 0.72],
+  yellow: [0.98, 0.85, 0.22], orange: [0.95, 0.66, 0.2], cyan: [0.56, 0.86, 0.88], blue: [0.38, 0.45, 0.85],
+  white: [1, 1, 1], black: [0.07, 0.07, 0.08],
+};
+
+// marker strokes per line group: width multiplier, dash lengths / gaps in px, etc.
+const MK = {
+  lidUp: { w: 1.55, dash: [60, 170], gap: [3, 14], gapP: 0.55 },
+  lidLo: { w: 1.3, dash: [35, 110], gap: [5, 18], gapP: 0.7 },
+  extra: { w: 1.3, min: 0.5, dash: [25, 80], gap: [4, 14], gapP: 0.5 },
+  ring: { w: 1.8, min: 2.2, arc: true },
+  crease: { w: 1.5, dash: [45, 130], gap: [8, 24], gapP: 0.75 },
+  lashLo: { w: 3, every: 3, len: 0.7, jl: 0.35 },
+  lashUp: { w: 3.4, every: 3, len: 0.85, jl: 0.45 },
+  tear: { w: 1.3 },
+  brow: { w: 1, dash: [70, 200], gap: [2, 10], gapP: 0.4 },
+  face: { w: 1 },
+};
+let MKN = 0; const MKG = {};
+function sliceArc(pts, cum, a, b) {
+  const at = d => {
+    let i = 1; while (i < cum.length - 1 && cum[i] < d) i++;
+    const f = (d - cum[i - 1]) / (cum[i] - cum[i - 1] || 1), p = pts[i - 1], q = pts[i];
+    return [[mix(p[0], q[0], f), mix(p[1], q[1], f), mix(p[2], q[2], f)], i];
+  };
+  const [pa, ia] = at(a), [pb, ib] = at(b), out = [pa];
+  for (let i = ia; i < ib; i++) out.push(pts[i]);
+  out.push(pb);
+  return out;
+}
+function markerize(pts, w, a, prof, closed) {
+  const g = MK[GRP]; if (!g) return [];
+  const k = MKG[GRP] = (MKG[GRP] || 0) + 1, id = MKN++;
+  const R = j => hash(id * 3.17 + j * 0.37, WB.seed * 1.91 + j * 0.71);
+  if (g.min && (GRP === 'ring' ? w < g.min : a < g.min)) return [];
+  if (g.every && k % g.every) return [];
+  const W = w * g.w;
+  if (g.len) pts = truncate(pts, g.len * (1 - (g.jl || 0) * R(9)));   // lashes: random length each frame
+  if (g.arc) {   // an open "C": leave out a random 15–40% of the circle
+    const n = pts.length - 1, gapN = Math.floor(n * (0.15 + 0.25 * R(1))), s0 = Math.floor(n * R(2)), out = [];
+    for (let i = 0; i <= n - gapN; i++) out.push(pts[(s0 + i) % n]);
+    return [[out, W, 1, tap(0.12, 0.2, 0.3), false]];
+  }
+  if (!g.dash) return [[pts, W, Math.min(1, a * 1.2), prof, closed]];
+  const cum = [0];
+  for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1], pts[i][2] - pts[i - 1][2]) / WB.wpp);
+  const total = cum[cum.length - 1], out = [];
+  let pos = R(5) * 6 * pxScale, j = 0;
+  while (pos < total - 2 && j < 40) {
+    const end = Math.min(total, pos + mix(g.dash[0], g.dash[1], R(10 + j)) * pxScale);
+    if (end - pos > 3) out.push([sliceArc(pts, cum, pos, end), W * (0.7 + 0.6 * R(20 + j)), 1, tap(0.15, 0.25, 0.3), false]);
+    pos = end + (R(30 + j) < g.gapP ? mix(g.gap[0], g.gap[1], R(40 + j)) * pxScale : -2 * pxScale);
+    j++;
+  }
+  return out;
+}
+
+// ─── Anime style ──────────────────────────────────────────────────────────────
+// Cel-shaded: the 3D eyeball itself is painted by a shader (white sclera with a hard
+// grey-blue shadow under the lid, a big glossy red iris with light streaks and a dark
+// rim, a layered pupil, bold white catchlights) and the lids are flat skin. Over that:
+// a heavy tapered lid line with a wing, clumped spiky lashes, a thin lower line.
+const AN = {
+  lidUp: { w: 5.2, a: 1, firstOnly: true, prof: s => mix(0.3, 1, sstep(0, 0.35, s)) * mix(1, 1.25, sstep(0.45, 0.85, s)) * mix(1, 0.25, sstep(0.9, 1, s)) },
+  lidLo: { w: 1.6, a: 1, part: [0.38, 1], prof: s => mix(0.1, 1.4, sstep(0, 0.75, s)) * mix(1, 0.55, sstep(0.94, 1, s)) },   // only the outer part
+  // (no under-eye folds or caruncle: anime leaves them out)
+  crease: { w: 0.85, a: 0.9, part: [0.3, 0.9], prof: s => Math.sin(Math.PI * s) },   // double-lid line: only a partial stroke
+  lashUp: { w: 1, a: 1 },
+  lashLo: { w: 1, a: 1 },
+  tear: { w: 1 },
+  brow: { w: 0.85, a: 1 },
+};
+const NAR = {
+  lidUp: { w: 4.4, a: 1, only1: true, prof: s => mix(0.5, 1, sstep(0, 0.12, s)) * mix(1, 0.75, sstep(0.9, 1, s)) },
+  lidLo: { w: 3.2, a: 1, part: [0.03, 1], prof: s => mix(0.45, 1, sstep(0, 0.3, s)) },
+  crease: { w: 2.5, a: 1, part: [0.1, 0.98], prof: s => mix(0.3, 1, sstep(0, 0.25, s)) * mix(1, 0.55, sstep(0.85, 1, s)) },
+  tear: { w: 1 },
+  brow: { w: 1.9, a: 1 },
+};
+function animeize(pts, w, a, prof, closed) {
+  const g = (STYLE === 'sharingan' ? NAR : AN)[GRP]; if (!g) return [];   // iris lines and glints: the shader paints those
+  const k = MKG[GRP] = (MKG[GRP] || 0) + 1;
+  if (g.every && k % g.every) return [];
+  if (g.only1 && k > 1) return [];
+  if (g.len && g.len !== 1) pts = pts.map(q => add(pts[0], scl(sub(q, pts[0]), g.len)));
+  if (g.part) pts = pts.slice(Math.floor(g.part[0] * (pts.length - 1)), Math.ceil(g.part[1] * (pts.length - 1)) + 1);
+  return [[pts, w * g.w, g.a ?? Math.min(1, a * (g.k || 1)), (g.firstOnly && k > 1) ? prof : g.prof || prof, closed]];
+}
+const ANIME = { iris: [0.33, 0.17, 0.08], ink: [0.08, 0.05, 0.06] };
+// Anime lashes: a few thick, tapered spikes (not hair-fine lashes), small and upright at
+// the inner corner, growing long and sweeping out toward the wing, with a smaller row between.
+// [u along the lid, length, sweep outward, curl, root width px]
+const ANIME_LASHES = [
+  [0.1, 0.05, -0.5, 0.6, 5], [0.2, 0.06, -0.3, 0.7, 5.5],                                   // small, at the inner corner
+  [0.72, 0.1, 1.2, 1, 9], [0.82, 0.15, 1.5, 1.1, 11], [0.91, 0.2, 1.8, 1.2, 13],             // the outer flicks…
+  [0.99, 0.24, 2, 1.25, 14], [1.06, 0.19, 2.1, 1.1, 12],                                     // …longest at the wing
+];
+const ANIME_LOWER = [[0.86, 0.05, 0.6, 4.5], [0.94, 0.065, 0.85, 5]];
+function animeLashes(o) {
+  GRP = 'lashLo';
+  for (const [u, L, sw, w] of ANIME_LOWER) {
+    const f = frameAt(thAt(u), loAt(u, o) - 0.6 * D), pts = [];
+    for (let k = 0; k <= 6; k++) { const q = k / 6; pts.push(add(f.p, scl(add(add(scl(f.n, 0.7 * q), scl(f.up, -(0.6 * q + 0.3 * q * q))), scl(f.al, sw * q)), L))); }
+    pushLine(pts, w, 1, q => Math.pow(1 - q, 0.9) + 0.05);
+  }
+  GRP = 'lashUp';
+  const roll = (1 - o * (1 - 0.6 * (1 - LO))) * 60 * D;
+  for (const [u, L, sw, curl, w] of ANIME_LASHES) {
+    const f = frameAt(thAt(u), upAt(u, o) - 24 * D * Math.max(0, u - 1));
+    const n = rotAbout(f.n, f.al, roll), up = rotAbout(f.up, f.al, roll), pts = [];
+    for (let k = 0; k <= 10; k++) {
+      const q = k / 10, v = add(add(scl(n, 0.8 * q), scl(up, -0.1 * q + curl * q * q)), scl(f.al, sw * (q + 0.5 * q * q)));
+      pts.push(add(f.p, scl(v, L)));
+    }
+    pushLine(pts, w, 1, q => Math.pow(1 - q, 1.1) * (1 + 0.15 * Math.sin(Math.PI * q)) + 0.03);   // thick root, sharp point
+  }
+}
+const animeProg = prog(`#version 300 es
+layout(location = 0) in vec3 a_p; uniform mat4 u_v, u_pr; out vec3 v_p;
+void main() { v_p = a_p; gl_Position = u_pr * u_v * vec4(a_p, 1.); }`, `#version 300 es
+precision highp float;
+in vec3 v_p; out vec4 o;
+uniform vec3 u_g, u_gx, u_gy, u_bg, u_iris; uniform float u_ir, u_pp, u_fa, u_up[24], u_lo[24];
+uniform vec2 u_lx; uniform vec4 u_cl[4], u_ce[4], u_cc[4], u_wob; uniform float u_mode, u_time;
+float h(float n) { return fract(sin(n * 91.345) * 47453.5453); }
+float edge(float x, float e) { float f = fwidth(x) * .75; return smoothstep(e - f, e + f, x); }
+// smooth value noise around a circle (N cells, seamless), for hand-painted unevenness
+float pn(float a, float N, float s) {
+  float x = (a / 6.2832 + .5) * N, i = floor(x), f = fract(x); f = f * f * (3. - 2. * f);
+  return mix(h(mod(i, N) + s), h(mod(i + 1., N) + s), f);
+}
+// a teardrop: a round body of radius r1 flowing smoothly (tangent lines) into a point r2 at distance l along +y
+float rq0(float x, float y) { return length(vec2(x, y)); }
+// hand-drawn boil for painted shapes: a fresh random phase each step, and a closed squiggle round a circle
+// (a few low harmonics, so the shape stays round but is re-inked with new bumps; 0 when wobble is off)
+float wph(float s) { return 6.2832 * h(u_wob.x * 1.7 + u_wob.y + s); }
+float sq(float a, float s) { return .5 * u_wob.w * (.5 * sin(3. * a + wph(s)) + .3 * sin(5. * a + wph(s + 1.)) + .2 * sin(9. * a + wph(s + 2.))); }
+float drop(vec2 p, float r1, float r2, float l) {
+  p.x = abs(p.x);
+  float b = (r1 - r2) / l, a = sqrt(1. - b * b), k = dot(p, vec2(-b, a));
+  if (k < 0.) return length(p) - r1;
+  if (k > a * l) return length(p - vec2(0., l)) - r2;
+  return dot(p, vec2(a, b)) - r1;
+}
+float lid(float arr[24], float x) {
+  float fx = clamp((x - u_lx.x) / (u_lx.y - u_lx.x), 0., 1.) * 23.;
+  int i0 = int(floor(fx)); int i1 = min(i0 + 1, 23);
+  return mix(arr[i0], arr[i1], fract(fx));
+}
+void main() {
+  vec3 p = normalize(v_p);
+  float shr0 = step(1.5, u_mode);   // Sharingan: Naruto's look — rounder iris, greyer whites
+  float J = u_wob.w;   // hand-drawn boil: every edge is re-inked a little differently each step
+  float wob = J * (.004 * sin(p.x * 17. + u_wob.x) + .0015 * sin(p.x * 41. + u_wob.y));   // a slightly uneven brush edge, not a wave
+  float du = lid(u_up, p.x) - p.y, dl = p.y - lid(u_lo, p.x);
+  float shS = 1. - edge(du, .2 + wob);                   // hard cel shadow cast by the upper lid
+  float shI = 1. - edge(du, .27 + wob * 1.3);            // …it reaches further down on the iris
+  float loS = 1. - edge(dl, .07 + wob * .6);             // a cool rim along the lower lid
+  vec3 col = mix(vec3(.975, .975, .985), vec3(.93, .93, .95), shr0);
+  col = mix(col, mix(vec3(.82, .84, .91), vec3(.84, .84, .87), shr0), max(loS, edge(length(p.xy), .84 + wob)));
+  col = mix(col, mix(vec3(.65, .67, .78), vec3(.72, .72, .76), shr0), shS);
+  // iris-local coords (1 = iris edge across); anime irises are tall ovals, not circles
+  float sI = sin(u_ir), front = step(0., dot(p, u_g));
+  float lx = dot(p, u_gx) / sI, ly = dot(p, u_gy) / sI, az = atan(ly, lx);
+  float r = length(vec2(lx, ly / mix(1.16, 1., shr0))) / (1. + J * (.004 * sin(5. * az + u_wob.z) + .002 * sin(11. * az + u_wob.x))) + (1. - front) * 9.;
+  float pr = sin(u_pp) / sI;
+  vec2 pq = vec2(lx, ly / 1.1) - J * .007 * vec2(h(u_wob.z + 1.) - .5, h(u_wob.z + 2.) - .5);   // the pupil lands a touch off each redraw…
+  float rp = length(pq) / pr / (1. + .035 * sq(atan(pq.y, pq.x), 3.));                           // …with an uneven outline (in pupil radii)
+  {   // (no branch: edge() needs screen derivatives everywhere)
+    // Painted like an anime colourist works, layer by layer:
+    vec3 base = u_iris, dark = u_iris * .42, lite = min(u_iris * 1.75 + .1, vec3(1));
+    vec3 ic = base;                                                        // 1 flat base
+    float bowl = -ly - .3 * lx * lx;                                       // curves follow the iris' roundness
+    ic = mix(ic, mix(base, lite, .55), edge(bowl, .1 + wob));              // 2 lit lower half: two hard cel steps…
+    ic = mix(ic, lite, edge(bowl, .5 + wob) * (.75 + .25 * edge(lx, -.1))); //   …brightest in a crescent at the bottom
+    float dome = ly - .45 * lx * lx;
+    ic = mix(ic, mix(base, dark, .7), edge(dome, .18 + wob));              // 3 shadow under the lashes across the top
+    ic = mix(ic, dark, shI);                                               //   (and the lid's own cast shadow)
+    // 4 fine light flecks and fibres in the lit part
+    //   (each redraw the strokes bend and slide a little, and each one starts and stops somewhere new)
+    float azr = az + J * (.006 * sin(r * 7. + wph(11.)) + .003 * sin(az * 5. + wph(12.)));
+    float k = (azr / 6.2832 + .5) * 36., id = mod(floor(k), 36.), f = abs(fract(k) - .5);
+    float r0 = .45 + .2 * h(id + 3.) + J * .015 * (h(id + u_wob.x * 7.) - .5), r1 = r0 + .15 + .15 * h(id + 7.) + J * .015 * (h(id + u_wob.y * 7.) - .5);
+    float lowr = 1. - edge(ly, -.05 + .2 * h(id + 5.));
+    float ray = step(.55, h(id)) * lowr * (1. - edge(f, .045 + .04 * h(id + 11.))) * edge(r, r0) * (1. - edge(r, r1));
+    ic = mix(ic, min(lite * 1.25 + .1, vec3(1)), .7 * ray * (1. - shI));
+    // 5 collarette: a thin spiky ring round the pupil splitting the iris
+    float cr = pr * (1.42 + .06 * sq(az, 7.)) + .01 * abs(sin(az * 12. + 1. + .2 * J * h(u_wob.y + 4.)));
+    ic = mix(ic, dark, (1. - edge(abs(r - cr), .01)) * .35);
+    ic = mix(ic, mix(ic, dark, .3), 1. - edge(r, cr));                     //   the inner iris sits a shade deeper
+    // 6 reflected cool light inside the upper-left edge (bounced off the lashes/sky)
+    float refl = (1. - edge(length(vec2(lx + .5, ly / 1.16 - .25)), .22)) * edge(r, .55) * (1. - edge(r, .86));
+    ic = mix(ic, ic + vec3(.06, .1, .2), .8 * refl);   // a faint cool lift, not a grey patch
+    // 7 edge darkening: a band inside the rim, heavier at the top, thin at the bottom; then the outline
+    ic = mix(ic, dark, edge(r, .97 - mix(.04, .14, smoothstep(-1., 1., ly)) + wob));
+    ic = mix(ic, vec3(.07, .04, .04), edge(r, .955 + J * .008 * sin(u_wob.y)));
+    // PewDiePie: hot red and black wavy bands flowing diagonally across the iris
+    // the pattern morphs as it flows: the band direction sways, the swells grow and flatten,
+    // bands bunch up and spread out, and a slow warp field bends the whole thing
+    float T = u_time, ang = -.44 + .22 * sin(T * .13) + .1 * sin(T * .31 + 2.), ca = cos(ang), sa = sin(ang);
+    float wu = lx * ca + ly * sa, wv = -lx * sa + ly * ca;
+    wu += .14 * sin(wv * 2.3 - T * .35) * sin(T * .17 + 1.);
+    wv += .16 * sin(wu * 1.7 + T * .4) * sin(T * .19);
+    float amp = .3 + .13 * sin(T * .23 + 1.), fq = 3.6 + .8 * sin(T * .11);
+    float ph = wu * fq + T * 1.1, wave = amp * sin(ph) + (.05 + .05 * sin(T * .29)) * sin(2. * ph + 1.2 + .8 * sin(T * .2)) + .05 * sin(wv * 2.5 + T * .6);
+    float spacing = 2.9 + .55 * sin(wu * 1.3 - wv * .8 + T * .21);            // bands bunch and spread
+    float bk = (wv + wave) * spacing - T * .3, tri = abs(fract(bk) - .5);
+    float th = .16 + .06 * sin(ph + 1.7) + .04 * sin(wv * 2. + T * .5);   // black bands swell and thin
+    vec3 pw = mix(vec3(1., 0., .25), vec3(.03, .01, .02), edge(tri, .5 - th));
+    pw = mix(pw, pw * .55, shI);
+    pw = mix(pw, vec3(.07, .04, .04), edge(r, .93));
+    float pew = 1. - step(.5, abs(u_mode - 1.)), shr = step(1.5, u_mode) * (1. - step(2.5, u_mode));
+    ic = mix(ic, pw, pew);
+    // Sharingan, painted after the anime close-up, imperfections included: a flat dusty-rose
+    // iris; a darker band inside the heavy outline whose inner edge wavers and whose tone is
+    // uneven; a ring of hand-drawn hatch marks in clusters with gaps; three smooth teardrop tomoe
+    // whose tails curve to needle points; a black pupil in a lumpy mauve disc.
+    float cyc = 6.5, sp = -(T * .45 + 2.0944 * (floor(T / cyc) + smoothstep(cyc - .7, cyc, mod(T, cyc))));
+    vec2 q = vec2(lx, ly); float rq = length(q), aq = atan(q.y, q.x);
+    vec3 INK = vec3(.1, .07, .08);
+    vec3 sc = vec3(.73, .52, .53);
+    float rb = .75 + .06 * (pn(aq, 9., 1.) - .5) + .025 * (pn(aq, 23., 7.) - .5) + .01 * (pn(aq, 61., 4.) - .5) + wob;        // ragged inner edge
+    vec3 band = mix(vec3(.35, .27, .28), vec3(.55, .43, .44), clamp(.4 + .4 * (lx - ly) + .5 * (pn(aq, 5., 13.) - .5), 0., 1.));
+    sc = mix(sc, band, edge(rq, rb));
+    sc = mix(sc, sc * .92, shI * .4);
+    // hatch marks: thin, uneven, grouped — gaps between the clusters
+    //   (redrawn each step: the marks bend and slide a little and their ends land differently; the clusters stay put)
+    float aqw = aq + J * (.003 * sin(rq * 12. + wph(21.)) + .002 * sin(aq * 3. + wph(22.)));
+    float kk = (aqw / 6.2832 + .5) * 110., tid = mod(floor(kk), 110.), tf = abs(fract(kk) - .5 + .12 * (h(tid + 9.) - .5));
+    float on = step(.2, pn(aq, 9., 40.)) * step(.1, h(tid + 5.));
+    float t0 = .44 + .07 * h(tid + 1.) + J * .012 * (h(tid + u_wob.x * 5.) - .5), t1 = .6 - .07 * h(tid + 2.) + J * .012 * (h(tid + u_wob.z * 5.) - .5);
+    sc = mix(sc, vec3(.2, .1, .11), .92 * on * (1. - edge(tf, .2 + .09 * h(tid + 3.))) * edge(rq, t0) * (1. - edge(rq, t1)));
+    // tomoe: smooth teardrops, the tail leaning clockwise off the radial and curving further as it goes
+    float sdf = 9.;
+    for (int k = 0; k < 3; k++) {
+      float th = sp + float(k) * 2.0944, ta = th + .62;
+      vec2 n = vec2(cos(th), sin(th)), ax = vec2(cos(ta), sin(ta)), bx = vec2(sin(ta), -cos(ta));
+      vec2 v = q - .53 * n, lv = vec2(dot(v, bx), dot(v, ax));
+      float hd = length(lv) - .125;                                                   // round head
+      float bend = 2.3 * max(lv.y, 0.), cb = cos(bend), sb = sin(bend);               // the tail hooks clockwise as it goes
+      vec2 tv = vec2(cb * lv.x - sb * lv.y, sb * lv.x + cb * lv.y) - vec2(.012, 0.);
+      float tl = drop(tv, .1, .002, .3);                                           // a thin tail to a needle point
+      float kb = .035, hb = clamp(.5 + .5 * (tl - hd) / kb, 0., 1.);
+      sdf = min(sdf, mix(tl, hd, hb) - kb * hb * (1. - hb));
+    }
+    sc = mix(sc, INK, 1. - edge(sdf, 0.));
+    // pupil: black, inside a lumpy mauve disc (both still dilate with mood)
+    float pd = pr * 1.45 * (1. + .1 * (pn(aq, 7., 21.) - .5) + .05 * (pn(aq, 17., 3.) - .5) + .04 * sq(aq, 31.));
+    sc = mix(sc, vec3(.42, .34, .36), 1. - edge(rq, pd));
+    sc = mix(sc, INK, 1. - edge(rq, pr * .82 * (1. + .04 * (pn(aq, 9., 5.) - .5) + .05 * sq(aq, 34.))));
+    sc = mix(sc, INK, edge(rq, .925 + J * .006 * sin(u_wob.y)));                                  // heavy outline
+    if (shr > .5) ic = sc;   // (uniform branch: keeps the unused pattern out of the other styles)
+    // 8 pupil: an iris-tinted near-black oval, a touch lighter along its lower edge
+    vec3 pc = mix(u_iris * .1, u_iris * .22, edge(-ly / pr, .55));
+    pc = mix(pc, vec3(.03, .02, .02), step(.5, u_mode));
+    ic = mix(ic, pc, (1. - shr0) * (1. - edge(rp, 1.)));
+    if (u_mode > 2.5) {   // face paint: a real dark-brown eye — deep brown, a little warmth low down, near-black pupil
+      vec3 br = mix(vec3(.1, .05, .035), vec3(.2, .1, .06), .6 * edge(-ly, .2 + wob) * edge(rq0(lx, ly), .45));
+      br = mix(br, br * .6, shI);
+      br = mix(br, vec3(.07, .035, .03), edge(r, .86));
+      ic = mix(br, vec3(.03, .015, .015), 1. - edge(length(vec2(lx, ly)) / pr, 1.));
+    }
+    col = mix(col, ic, 1. - edge(r, 1.));
+  }
+  for (int i = 0; i < 4; i++) {   // 9 highlights: pure white ovals and dots, plus a soft sky-blue reflection
+    vec3 c = u_cl[i].xyz, ex = u_ce[i].xyz, ey = cross(c, ex), d = p - c;
+    vec2 hq = vec2(dot(d, ex) / u_cl[i].w, dot(d, ey) / u_ce[i].w);   // cel styles: each redraw the highlight's outline is re-inked unevenly
+    float q = length(hq) / (1. + .07 * (1. - step(2.5, u_mode)) * sq(atan(hq.y, hq.x), 41. + 3. * float(i)));
+    col = mix(col, u_cc[i].rgb, u_cc[i].a * (1. - edge(q, 1.)) * step(0., dot(p, c)) * step(.0001, u_cl[i].w));
+  }
+  o = vec4(mix(u_bg, col, u_fa), 1);
+}`);
+const socket = meshVAO((BU + 1) * (BV + 1), gridIdx(BU, BV)), sockPos = new Float32Array((BU + 1) * (BV + 1) * 3);
+const socketProg = prog(`#version 300 es
+layout(location = 0) in vec3 a_p; uniform mat4 u_v, u_pr; out vec3 v_p;
+void main() { v_p = a_p; gl_Position = u_pr * u_v * vec4(a_p, 1.); }`, `#version 300 es
+precision highp float; in vec3 v_p; out vec4 o;
+uniform vec3 u_bg, u_up; uniform vec2 u_lx; uniform float u_fa;
+void main() {   // the white of the eye carries on into the corners, turning pink at the inner corner
+  vec3 c = vec3(.86, .86, .89);
+  c = mix(c, vec3(.72, .72, .77), smoothstep(-.1, .5, v_p.y - u_up.x));
+  c = mix(c, vec3(.84, .55, .53), smoothstep(u_lx.x + .3, u_lx.x + .05, v_p.x));
+  c = mix(c, vec3(.86, .66, .64), .6 * smoothstep(u_lx.y - .15, u_lx.y, v_p.x));
+  o = vec4(mix(u_bg, c, u_fa), 1);
+}`);
+function drawSocket(V, P, x0, x1, fa) {   // what you see past the eyeball through the corners of the opening
+  let k = 0;
+  // a flat disc through the eye's middle, just inside the skin shell's outline: the eyeball hides it from
+  // the front, it can never poke out of the shell, and it fills the corners of the opening behind the eye
+  for (let i = 0; i <= BU; i++) for (let j = 0; j <= BV; j++) {
+    const a = i / BU * 2 * Math.PI, r = j / BV;
+    sockPos[k++] = SX + RX * 0.985 * r * Math.cos(a); sockPos[k++] = RY * 0.985 * r * Math.sin(a); sockPos[k++] = -0.02;
+  }
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, socket.vbo); gl.bufferSubData(gl.ARRAY_BUFFER, 0, sockPos);
+  gl.useProgram(socketProg.p);
+  const su = socketProg.u;
+  gl.uniformMatrix4fv(su.u_v, false, V); gl.uniformMatrix4fv(su.u_pr, false, P);
+  gl.uniform3fv(su.u_bg, bgCol); gl.uniform3f(su.u_up, 0.25, 0, 0); gl.uniform2f(su.u_lx, x0, x1); gl.uniform1f(su.u_fa, fa);
+  gl.bindVertexArray(socket.vao); gl.drawElements(gl.TRIANGLES, socket.count, gl.UNSIGNED_INT, 0);
+}
+const lidUpY = new Float32Array(24), lidLoY = new Float32Array(24), lidCrY = new Float32Array(24);
+const paintProg = prog(`#version 300 es
+layout(location = 0) in vec3 a_p; uniform mat4 u_v, u_pr; uniform vec3 u_cam; out vec3 v_p; out vec2 v_q;
+void main() {
+  v_p = a_p;
+  // the paint is pinned to the face: lids and face surface share x,y wherever they meet, so it's seamless
+  v_q = a_p.xy + 0. * u_cam.xy;
+  gl_Position = u_pr * u_v * vec4(a_p, 1.);
+}`, `#version 300 es
+precision highp float; in vec3 v_p; in vec2 v_q; out vec4 o;
+uniform vec3 u_cam; uniform vec4 u_ell;
+// the sculpted face (mirrors faceAt() in JS) and the lid ellipsoid it blends into — for smooth normals
+float faceZ(vec2 q) {
+  float nx = -2.45, xm = q.x < nx ? 2. * nx - q.x : q.x, y = q.y;
+  float z = .55 - .03 * xm * xm - .02 * (y + .3) * (y + .3);
+  z += .36 * exp(-pow((y - 1.45) / .36, 2.) - pow((xm + .4) / 2., 2.));
+  z += .3 * exp(-pow((xm - .6) / 1.1, 2.) - pow((y + 1.6) / .6, 2.));
+  z -= .15 * exp(-(xm * xm / 1.6 + y * y));
+  z -= .35 * smoothstep(1.6, 3.4, xm);
+  float nw = .42 + .1 * max(0., -y);
+  z += (.5 + .4 * smoothstep(.5, -2.6, y)) * exp(-pow((q.x - nx) / nw, 2.)) * smoothstep(2.3, 1.1, y);
+  return z;
+}
+float surfZ(vec2 q) {
+  float qq = pow((q.x - u_ell.w) / u_ell.x, 2.) + pow(q.y / u_ell.y, 2.);
+  float lz = qq < 1. ? u_ell.z * sqrt(1. - qq) : -9., f = faceZ(q), k = .25 * smoothstep(.85, 1., sqrt(qq));
+  float h = k > .001 ? max(k - abs(lz - f), 0.) / k : 0.;
+  return max(lz, f) + h * h * k * .25;
+}
+uniform vec3 u_bg; uniform float u_up[24], u_lo[24], u_fa, u_wj, u_hole; uniform vec4 u_lx, u_wob;
+float h(float n) { return fract(sin(n * 91.345) * 47453.5453); }
+float pn(float a, float N, float s) {
+  float x = (a / 6.2832 + .5) * N, i = floor(x), f = fract(x); f = f * f * (3. - 2. * f);
+  return mix(h(mod(i, N) + s), h(mod(i + 1., N) + s), f);
+}
+float edge(float x, float e) { float f = fwidth(x) * .75; return smoothstep(e - f, e + f, x); }
+float lid(float arr[24], float x) {
+  float fx = clamp((x - u_lx.x) / (u_lx.y - u_lx.x), 0., 1.) * 23.;
+  int i0 = int(floor(fx)); int i1 = min(i0 + 1, 23);
+  return mix(arr[i0], arr[i1], fract(fx));
+}
+float hh(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vn(vec2 p) {
+  vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
+  return mix(mix(hh(i), hh(i + vec2(1, 0)), f.x), mix(hh(i + vec2(0, 1)), hh(i + vec2(1, 1)), f.x), f.y);
+}
+float fbm(vec2 p) { return .5 * vn(p) + .3 * vn(p * 2.1 + 3.7) + .2 * vn(p * 4.3 + 9.1); }
+void main() {
+  // the face skips the eyelid area entirely: the lids paint that (and its opening) exactly
+  {   // face and lids hand over exactly: wherever the face rises above the eyelid dome it's the face,
+      // elsewhere the lids — decided by the same test on both, so there's no gap and no overlap
+    float qq = pow((v_p.x - u_ell.w) / u_ell.x, 2.) + pow(v_p.y / u_ell.y, 2.);
+    float above = qq >= 1. ? 9. : surfZ(v_p.xy) - u_ell.z * sqrt(max(1. - qq, 0.));
+    // (they overlap a little at the handover, so the meshes' small differences never open a crack)
+    if (u_hole > .5 ? above < .0005 && qq < .85 && abs(v_p.y) < .55 : above > .07 && v_p.z > -.05) discard;   // (round the rim both draw: same paint, no cracks)
+  }
+  vec2 p = v_q - vec2((u_lx.x + u_lx.y) * .5, .02);
+  vec2 e = vec2(p.x, p.y / .94); float r = length(e), a = atan(e.y, e.x);
+  float J = u_wj, wob = J * .006 * sin(a * 9. + u_wob.x);
+  vec3 INK = vec3(.07, .07, .12);
+  // the white face paint is hand-applied too: broad diagonal brush strokes, thinner patches where the
+  // skin tone shows through, a few specks — strongest near the eye, thinning out with the unfinished face
+  vec2 wp = mat2(.8, .6, -.6, .8) * p;
+  float wStreak = fbm(vec2(wp.x * 1.4, wp.y * 7.) + vec2(fbm(p * 2.2 + 5.) * 1.5, 0.));
+  float wSheer = smoothstep(.58, .82, fbm(p * 1.9 + 31.));
+  float wHere = 1. - smoothstep(2.6, 4.4, r + .6 * (fbm(p * 1.1 + 17.) - .5));
+  // two passes of strokes crossing at an angle, fine bristle lines dragged through them, chalky highlights
+  vec2 wq = mat2(.97, -.26, .26, .97) * p;
+  float wStreak2 = fbm(vec2(wq.x * 1.1, wq.y * 9.) + 40.);
+  float bristle = vn(vec2(wp.x * 1.6, wp.y * 48.)) * vn(vec2(wp.x * .7 + 9., wp.y * 21.));
+  vec3 whitePaint = mix(u_bg * .9, vec3(.985, .985, .99), clamp(.15 + .8 * wStreak * (.6 + .5 * wStreak2), 0., 1.));
+  whitePaint *= 1. - .07 * smoothstep(.35, .7, bristle);                         // bristle grooves
+  whitePaint = mix(whitePaint, vec3(.99), .5 * smoothstep(.72, .9, vn(vec2(wp.x * 2.5, wp.y * 30.) + 7.)));   // ridges catching light
+  whitePaint = mix(whitePaint, vec3(.84, .76, .73), .4 * wSheer);
+  whitePaint = mix(whitePaint, whitePaint * .9, step(.988, hh(floor(p * 80. + 3.))) * (1. - smoothstep(.15, .3, length(fract(p * 80. + 3.) - .5))));
+  vec3 col = mix(u_bg, whitePaint, wHere);
+  // the blue circle: a hand-painted edge, brush streaks in the paint
+  float Rb = 1.72 + .03 * (pn(a, 11., 1.) - .5) + .012 * (pn(a, 41., 5.) - .5) + wob
+    + .035 * pow(vn(vec2(a * 40., 1.)), 6.) - .02 * pow(vn(vec2(a * 70., 5.)), 4.);   // bristle drag: little tails and nicks at the edge
+  // lace: a ring of overlapping black loops arching out from the circle's edge
+  // (every loop is tested, so there are no seams between them)
+  float lace = 9.;
+  for (int j = 0; j < 14; j++) {
+    float id = float(j), ang = (id / 14.) * 6.2832 + .1 * (h(id + 3.) - .5);
+    vec2 c = (1.76 + .05 * h(id + 7.)) * vec2(cos(ang), sin(ang));
+    float rl = .41 + .05 * h(id + 9.);
+    vec2 dc = e - c; float la = atan(dc.y, dc.x);
+    float wl = .006 * (sin(la * 2. + id * 7.) + .6 * sin(la * 3. + id * 3.));   // (periodic round the loop: no seam)                       // a hand-drawn loop: not quite round…
+    float th = (.013 + .008 * h(id + 11.)) * (1. + .25 * sin(la * 2. + id * 5.) + .15 * sin(la * 5. + id));   // …and the pen pressure varies
+    lace = min(lace, abs(length(dc) - rl - wl) - th);
+  }
+  lace = 1. - edge(lace, 0.);
+  col = mix(col, INK, lace * edge(r, Rb - .05));
+  // the paint: brush streaks sweeping round the eye, thinner (sheer) patches where the white shows
+  // through, a few specks and pits, and a couple of stray hairs caught in it
+  vec2 bp = vec2(a * 2.2, r * 26.);
+  float streak = fbm(bp + vec2(fbm(p * 3.) * 2., 0.));
+  float sheer = smoothstep(.62, .85, fbm(p * 2.6 + 11.)) * (.35 + .65 * smoothstep(.9, 1.7, r));
+  vec3 blue = vec3(.34, .53, .86) * (.9 + .16 * streak);
+  blue = mix(blue, mix(u_bg, vec3(.55, .7, .93), .5), .45 * sheer);
+  float sp = hh(floor(p * 90.)), spd = length(fract(p * 90.) - .5);
+  blue = mix(blue, blue * .7, step(.985, sp) * (1. - smoothstep(.15, .3, spd)));     // dark specks
+  blue = mix(blue, blue * 1.18, step(.99, hh(floor(p * 55.) + 7.)) * (1. - smoothstep(.1, .35, length(fract(p * 55.) - .5))));   // pits
+  float hair = 9.;
+  hair = min(hair, abs(p.x - .45 - .25 * p.y - .06 * sin(p.y * 3.)) + step(-.6, p.y) + step(p.y, -1.6));
+  hair = min(hair, abs(p.y + 1.25 + .12 * p.x + .05 * sin(p.x * 4.)) + step(.9, abs(p.x + .2)));
+  blue = mix(blue, vec3(.1, .14, .3), .45 * (1. - smoothstep(.003, .007, hair)));
+  col = mix(col, blue, 1. - edge(r, Rb));
+  // near the eye
+  float t = clamp((v_p.x - u_lx.x) / (u_lx.y - u_lx.x), 0., 1.), tap = pow(sin(3.14159 * t), .7) * step(u_lx.x, v_p.x) * step(v_p.x, u_lx.y);
+  float du = v_p.y - lid(u_up, v_p.x), dl = lid(u_lo, v_p.x) - v_p.y;
+  col = mix(col, vec3(.07, .1, .25), step(0., du) * (1. - smoothstep(0., .1 + .22 * tap, du)) * tap * .9);   // smoky blue-black over the lid
+  // bare skin: a margin under the lower lid that wraps smoothly round both corners (an almond past each end)
+  float tX = (v_p.x - u_lx.x) / (u_lx.y - u_lx.x), tapE = sqrt(clamp(1. - pow((tX - .5) / .6, 2.), 0., 1.));
+  float inside = step(0., tX) * step(tX, 1.);
+  float ml = (.06 + .2 * pow(sin(3.14159 * pow(clamp(tX, 0., 1.), 1.15)), .9)) * tapE;
+  float mt = (1. - inside) * .06 * tapE;                                            // past the corners it reaches up a little too
+  float bare = step(.001, tapE) * edge(dl, -mt) * (1. - edge(dl, ml + wob)) * (1. - inside * step(0., du));
+  vec3 skin = mix(vec3(.62, .43, .36), vec3(.58, .3, .26), (1. - smoothstep(-.08, .14, tX)) * .7);   // bare skin, rosy at the inner corner
+  col = mix(col, mix(skin, skin * .8, (1. - smoothstep(0., .06, dl)) * step(0., dl)), bare);
+  // The face is only sketched in: soft form shading and pencil contours where the surface turns away
+  // from you (nose, cheek, temple, the eyelid mound), drawn near the eye and fading out further away —
+  // but the sides of the face, hidden from the front, get drawn in further as you orbit round to them.
+  vec3 vd = normalize(u_cam - v_p), N;
+  if (u_hole > .5) {   // face: from the height field
+    float ep = .01;
+    N = normalize(vec3(-(surfZ(v_p.xy + vec2(ep, 0.)) - surfZ(v_p.xy - vec2(ep, 0.))) / (2. * ep),
+                       -(surfZ(v_p.xy + vec2(0., ep)) - surfZ(v_p.xy - vec2(0., ep))) / (2. * ep), 1.));
+  } else N = normalize(vec3((v_p.x - u_ell.w) / (u_ell.x * u_ell.x), v_p.y / (u_ell.y * u_ell.y), v_p.z / (u_ell.z * u_ell.z)));   // lids: the ellipsoid
+  if (u_hole > .5 && dot(N, vd) < 0. && pow((v_p.x - u_ell.w) / u_ell.x, 2.) + pow(v_p.y / u_ell.y, 2.) < 1.) discard;   // the face's back, seen from inside the eye
+  if (u_hole < .5 && dot(N, vd) < 0.) {   // looking into the eye past the lid edge: the lids' inside is eye-white
+    float qi = pow((v_p.x - u_ell.w) / u_ell.x, 2.) + pow(v_p.y / u_ell.y, 2.);
+    if (qi > .78 || abs(v_p.y) > .55) discard;   // (anywhere else it's just the shell's inside showing past the face: skip it)
+    o = vec4(mix(u_bg, mix(vec3(.86, .86, .89), vec3(.72, .72, .77), smoothstep(0., .4, v_p.y)), u_fa), 1); return;
+  }
+  float side = 1. - abs(N.z), rr = length(vec2(p.x, p.y * 1.1));
+  float reveal = 1. - smoothstep(1.7 + 1.8 * side, 3.6 + 3. * side, rr + .5 * (fbm(v_p.xy * 1.3) - .5));
+  float facing = abs(dot(N, vd)), lit = clamp(dot(N, normalize(vec3(-.45, .6, .66))), 0., 1.);
+  col *= 1. - .13 * reveal * (1. - lit);                                          // soft form shading
+  float contour = (1. - smoothstep(.04, .26, facing)) * reveal;
+  contour *= .35 + .65 * smoothstep(.25, .6, vn(v_p.xy * 7. + v_p.z * 3.));       // broken, sketchy pencil line
+  col = mix(col, vec3(.25, .25, .32), .75 * contour);
+  o = vec4(mix(u_bg, col, u_fa), 1);
+}`);
+// a big quad behind everything (the plane through the eye's centre), for the paint outside the lids
+// The face around the eye (face paint): one continuous surface. Near the eye it IS the eyelid
+// ellipsoid; further out it eases (a smooth fillet) into a gently rounded face, so the eye sits in a
+// face rather than a ball sitting on a board. A height field z(x, y) on a polar grid, finer at the centre.
+const FNR = 150, FNA = 256, face = meshVAO((FNR + 1) * (FNA + 1), gridIdx(FNR, FNA)), facePos = new Float32Array((FNR + 1) * (FNA + 1) * 3);
+let faceEye = null;
+// A simple sculpted face (this is a left eye: the nose is toward -x). Everything is kept below the
+// eyelids near the opening, so lids, lashes and blinks are untouched.
+function faceAt(x, y) {
+  const nx = -2.45, xm = x < nx ? 2 * nx - x : x;                    // the far half of the face mirrors across the nose
+  let z = 0.55 - 0.03 * xm * xm - 0.02 * (y + 0.3) ** 2;            // a rounded face
+  z += 0.36 * Math.exp(-(((y - 1.45) / 0.36) ** 2) - ((xm + 0.4) / 2) ** 2);   // brow ridge
+  z += 0.3 * Math.exp(-(((xm - 0.6) / 1.1) ** 2) - ((y + 1.6) / 0.6) ** 2);    // cheekbone
+  z -= 0.15 * Math.exp(-(xm * xm / 1.6 + y * y));                    // the eye socket
+  z -= 0.35 * sstep(1.6, 3.4, xm);                                  // the temple turns away
+  const nw = 0.42 + 0.1 * Math.max(0, -y);                          // nose: a ridge on the midline, rising toward the tip
+  z += (0.5 + 0.4 * sstep(0.5, -2.6, y)) * Math.exp(-(((x - nx) / nw) ** 2)) * sstep(2.3, 1.1, y);
+  return z;
+}
+function buildFace() {
+  if (faceEye === EYE) return;
+  faceEye = EYE;
+  const smax = (a, b, k) => { const h = Math.max(k - Math.abs(a - b), 0) / k; return Math.max(a, b) + h * h * k * 0.25; };
+  let n = 0;
+  for (let i = 0; i <= FNR; i++) for (let j = 0; j <= FNA; j++) {
+    const r = 7 * Math.pow(i / FNR, 1.7), a = j / FNA * 2 * Math.PI, x = r * Math.cos(a), y = r * Math.sin(a);
+    const q = ((x - SX) / RX) ** 2 + (y / RY) ** 2;
+    const lidZ = q < 1 ? RZ * Math.sqrt(1 - q) : -9;                 // the eyelid skin
+    const faceZ = faceAt(x, y);
+    const k = 0.25 * sstep(0.85, 1, Math.sqrt(q));                   // blend only well away from the opening
+    facePos[n++] = x; facePos[n++] = y; facePos[n++] = k > 0.001 ? smax(lidZ, faceZ, k) : Math.max(lidZ, faceZ);
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, face.vbo); gl.bufferSubData(gl.ARRAY_BUFFER, 0, facePos);
+}
+
+// glitter: twinkling specks on the lid and among the lashes (additive points)
+const glitProg = prog(`#version 300 es
+layout(location = 0) in vec3 a_p; layout(location = 1) in vec4 a_c; layout(location = 2) in float a_s;
+uniform mat4 u_v, u_pr; out vec4 v_c;
+void main() { gl_Position = u_pr * u_v * vec4(a_p, 1.); gl_PointSize = a_s; v_c = a_c; }`, `#version 300 es
+precision mediump float; in vec4 v_c; out vec4 o;
+void main() {
+  vec2 d = gl_PointCoord * 2. - 1.; float r = length(d);
+  float core = exp(-r * r * 14.), rays = exp(-abs(d.x) * 16.) * exp(-d.y * d.y * 2.5) + exp(-abs(d.y) * 16.) * exp(-d.x * d.x * 2.5);
+  o = vec4(v_c.rgb, clamp(core + .7 * rays * (1. - r), 0., 1.) * v_c.a);
+}`);
+const GLIT = [], GLN = 110, glitBuf = new Float32Array(GLN * 8);
+{
+  let r = 5; const rand = () => (r = (r * 16807) % 2147483647) / 2147483647;
+  const cols = [[0.55, 0.92, 1], [0.9, 0.97, 1], [0.4, 0.62, 1], [0.6, 0.85, 1], [1, 0.82, 0.5]];
+  for (let i = 0; i < GLN; i++) {
+    const lash = rand() < 0.45;
+    GLIT.push({ u: 0.2 + 0.85 * Math.pow(rand(), 0.6), off: lash ? rand() * 3 : 1 + rand() * 13, lift: lash ? 0.04 + rand() * 0.22 : 0.004,
+      rate: 1.5 + rand() * 5, ph: rand() * 6.28, big: rand() < 0.15 ? 1.8 : 0.6 + rand() * 0.6, col: cols[rand() < 0.06 ? 4 : Math.floor(rand() * 4)] });
+  }
+}
+const glitVAO = gl.createVertexArray(), glitVBO = gl.createBuffer();
+gl.bindVertexArray(glitVAO); gl.bindBuffer(gl.ARRAY_BUFFER, glitVBO);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 12);
+gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 32, 28);
+gl.bindVertexArray(null);
+function drawGlitter(V, P, o) {
+  const fa = sstep(0.4, 0.8, DRAW.p);
+  if (fa <= 0) return;
+  const roll = (1 - o) * 60 * D;
+  GLIT.forEach((g, i) => {
+    const f = frameAt(thAt(g.u), upAt(g.u, o) + g.off * D), n = rotAbout(f.n, f.al, roll), up = rotAbout(f.up, f.al, roll);
+    const p = add(f.p, add(scl(n, g.lift), scl(up, g.lift * 0.6)));
+    const tw = Math.pow(Math.max(0, Math.sin(now * g.rate + g.ph)), 5);
+    glitBuf.set([...p, ...g.col, (0.3 + 0.7 * tw) * fa, (4 + 20 * tw * g.big) * pxScale], i * 8);
+  });
+  gl.useProgram(glitProg.p);
+  gl.uniformMatrix4fv(glitProg.u.u_v, false, V); gl.uniformMatrix4fv(glitProg.u.u_pr, false, P);
+  gl.disable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+  gl.bindVertexArray(glitVAO); gl.bindBuffer(gl.ARRAY_BUFFER, glitVBO); gl.bufferData(gl.ARRAY_BUFFER, glitBuf, gl.DYNAMIC_DRAW);
+  gl.drawArrays(gl.POINTS, 0, GLN);
+  gl.bindVertexArray(null);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+}
+
+const skinProg = prog(`#version 300 es
+layout(location = 0) in vec3 a_p; uniform mat4 u_v, u_pr; out vec3 v_p;
+void main() { v_p = a_p; gl_Position = u_pr * u_v * vec4(a_p, 1.); }`, `#version 300 es
+precision highp float; in vec3 v_p; out vec4 o;
+uniform vec3 u_bg, u_sh, u_cam; uniform float u_up[24], u_cr[24], u_amt, u_fa; uniform vec4 u_lx, u_ell;
+float lid(float arr[24], float x, vec2 lx) {
+  float fx = clamp((x - lx.x) / (lx.y - lx.x), 0., 1.) * 23.;
+  int i0 = int(floor(fx)); int i1 = min(i0 + 1, 23);
+  return mix(arr[i0], arr[i1], fract(fx));
+}
+void main() {   // flat skin; for Sharingan a shaded fold between the lid edge and the crease
+  // seen from inside (looking into the eye past the lid edge): page colour near the opening, otherwise hidden
+  vec3 N = vec3((v_p.x - u_ell.w) / (u_ell.x * u_ell.x), v_p.y / (u_ell.y * u_ell.y), v_p.z / (u_ell.z * u_ell.z));
+  if (dot(N, u_cam - v_p) < 0.) {
+    float qi = pow((v_p.x - u_ell.w) / u_ell.x, 2.) + pow(v_p.y / u_ell.y, 2.);
+    if (qi > .78 || abs(v_p.y) > .55 || v_p.z < 0.) discard;
+    o = vec4(u_bg, 1); return;   // cel styles: just the page colour, like a flat anime fill
+  }
+  float yu = lid(u_up, v_p.x, u_lx.xy), yc = lid(u_cr, v_p.x, u_lx.zw), f = fwidth(v_p.y) * .75;
+  float band = smoothstep(yu - f, yu + f, v_p.y) * (1. - smoothstep(yc - f, yc + f, v_p.y)) * step(u_lx.x, v_p.x) * step(v_p.x, u_lx.y) * step(0., v_p.z);   // (front only)
+  o = vec4(mix(u_bg, u_sh, band * u_amt), 1);
+}`);
+function resampleLid(fn, out) {
+  const e = []; for (let i = 0; i <= 60; i++) e.push(surf(thAt(i / 60), fn(i / 60)));
+  const x0 = e[0][0], x1 = e[60][0];
+  for (let i = 0, j = 1; i < 24; i++) {
+    const x = mix(x0, x1, i / 23);
+    while (j < 60 && e[j][0] < x) j++;
+    out[i] = mix(e[j - 1][1], e[j][1], clamp((x - e[j - 1][0]) / (e[j][0] - e[j - 1][0] || 1), 0, 1));
+  }
+  return [x0, x1];
+}
+// catchlights: [x, y on the cornea, radius across, radius tall, tilt°] — a big oval up by
+// the pupil, a small dot low on the iris, and a tiny one when sparkly
+// Sharingan: a flat oval low on the left, a tiny one up on the right (as in the anime)
+// face paint: two little highlights on the pupil, one icy, one warm (as in the photo)
+const PAINT_CATCH = [
+  [0.02, 0.0, 0.032, 0.032, 0, [0.85, 0.97, 1], 1], [-0.1, 0.05, 0.022, 0.022, 0, [1, 0.86, 0.6], 0.95],
+  [0, 0, 0, 0, 0, [1, 1, 1], 0], [-0.38, -0.02, 0.014, 0.014, 0, [1, 1, 1], 0.9],
+];
+const SHAR_CATCH = [
+  [-0.3, -0.27, 0.1, 0.046, 22, [0.94, 0.93, 0.93], 1], [0.42, 0.22, 0.03, 0.019, 35, [0.95, 0.94, 0.94], 1],
+  [0, 0, 0, 0, 0, [1, 1, 1], 0], [0, 0, 0, 0, 0, [1, 1, 1], 0],
+];
+const ANIME_CATCH = [
+  [-0.16, 0.16, 0.1, 0.13, -20, [1, 1, 1], 1],          // the big highlight, upper left
+  [0.2, -0.2, 0.035, 0.035, 0, [1, 1, 1], 1],           // a small dot, lower right
+  [-0.04, 0.27, 0.02, 0.02, 0, [1, 1, 1], 1],           // a tiny sparkle (cute / sparkly)
+  [0.24, -0.08, 0.02, 0.02, 0, [1, 1, 1], 0.9],          // and a second small dot beside it
+];
+function animePaint(V, P, o) {
+  const [x0, x1] = resampleLid(u => upAt(u, o), lidUpY); resampleLid(u => loAt(u, o), lidLoY);
+  const J = WB.jit, S = WB.seed, R = k => hash(k * 4.7, S * 1.37 + k);
+  const jx = 0, jy = 0;   // fills never move; only their edges' finish changes
+  gl.colorMask(true, true, true, true);
+  gl.useProgram(animeProg.p);
+  const u = animeProg.u;
+  gl.uniformMatrix4fv(u.u_v, false, V); gl.uniformMatrix4fv(u.u_pr, false, P);
+  gl.uniform3fv(u.u_g, look([0, 0, 1], EGX + jx, EGY + jy)); gl.uniform3fv(u.u_gx, look([1, 0, 0], EGX + jx, EGY + jy)); gl.uniform3fv(u.u_gy, look([0, 1, 0], EGX + jx, EGY + jy));
+  gl.uniform3fv(u.u_bg, bgCol); gl.uniform3fv(u.u_iris, ANIME.iris);
+  gl.uniform1f(u.u_ir, IR * (STYLE === 'sharingan' || STYLE === 'paint' ? 1.0 : 1.18)); gl.uniform1f(u.u_pp, PR0 * PK * (STYLE === 'sharingan' ? 0.46 : STYLE === 'paint' ? 1.05 : 1.3)); gl.uniform1f(u.u_fa, sstep(0.18, 0.5, DRAW.p));
+  gl.uniform1fv(u['u_up[0]'], lidUpY); gl.uniform1fv(u['u_lo[0]'], lidLoY); gl.uniform2f(u.u_lx, x0, x1);
+  gl.uniform4f(u.u_wob, R(3) * 6.28, R(4) * 6.28, R(5) * 6.28, J);
+  gl.uniform1f(u.u_mode, STYLE === 'pewds' ? 1 : STYLE === 'sharingan' ? 2 : STYLE === 'paint' ? 3 : 0); gl.uniform1f(u.u_time, now);
+  const cl = [], ce = [], cc = [];
+  (STYLE === 'sharingan' ? SHAR_CATCH : STYLE === 'paint' ? PAINT_CATCH : ANIME_CATCH).forEach(([x, y, rx, ry, tilt, rgb, al], i) => {
+    // cel styles: the highlights are redrawn each wobble step too — landing a touch off, a little bigger or smaller
+    const cj = isCel() ? J : 0, g = i === 3 ? 1 : 1 + 0.25 * SPARK, on = i !== 2 || SPARK > 0.1, wj = 1 + cj * 0.04 * (R(40 + i) - 0.5);
+    cc.push(...rgb, al);
+    const c = look(nrm([x + cj * 0.006 * (R(20 + i) - 0.5), y + cj * 0.006 * (R(30 + i) - 0.5), 1]), EGX * 0.5, EGY * 0.5);
+    let ex = nrm(cross([0, 1, 0], c)); const ey = cross(c, ex), t = tilt * D;
+    ex = add(scl(ex, Math.cos(t)), scl(ey, Math.sin(t)));
+    cl.push(...c, on ? rx * g * wj * (i === 2 ? sstep(0.1, 0.6, SPARK) : 1) : 0); ce.push(...ex, ry * g * wj * (i === 2 ? sstep(0.1, 0.6, SPARK) : 1));
+  });
+  gl.uniform4fv(u['u_cl[0]'], cl); gl.uniform4fv(u['u_ce[0]'], ce); gl.uniform4fv(u['u_cc[0]'], cc);
+  gl.bindVertexArray(ball.vao); gl.drawElements(gl.TRIANGLES, ball.count, gl.UNSIGNED_INT, 0);
+  // the lids are flat skin, the same colour as the page, so the eye sits in the face
+  if (STYLE === 'paint') {   // face paint on the lids and on the backdrop behind them
+    const fa = sstep(0.05, 0.4, DRAW.p);
+    drawSocket(V, P, x0, x1, fa);
+    gl.useProgram(paintProg.p);
+    const k = paintProg.u;
+    gl.uniformMatrix4fv(k.u_v, false, V); gl.uniformMatrix4fv(k.u_pr, false, P);
+    gl.uniform3fv(k.u_bg, bgCol); gl.uniform1fv(k['u_up[0]'], lidUpY); gl.uniform1fv(k['u_lo[0]'], lidLoY);
+    gl.uniform4f(k.u_lx, x0, x1, 0, 0); gl.uniform1f(k.u_fa, sstep(0.05, 0.4, DRAW.p));
+    gl.uniform4f(k.u_ell, RX, RY, RZ, SX);
+    gl.uniform3f(k.u_cam, -(V[0] * V[12] + V[1] * V[13] + V[2] * V[14]), -(V[4] * V[12] + V[5] * V[13] + V[6] * V[14]), -(V[8] * V[12] + V[9] * V[13] + V[10] * V[14]));
+    gl.uniform1f(k.u_wj, J); gl.uniform4f(k.u_wob, R(3) * 6.28, R(4) * 6.28, 0, 0);
+    gl.uniform1f(k.u_hole, 0);
+    for (const m of lids) { gl.bindVertexArray(m.vao); gl.drawElements(gl.TRIANGLES, m.count, gl.UNSIGNED_INT, 0); }
+    buildFace(); gl.uniform1f(k.u_hole, 1);
+    gl.bindVertexArray(face.vao); gl.drawElements(gl.TRIANGLES, face.count, gl.UNSIGNED_INT, 0);
+    gl.bindVertexArray(null);
+    return;
+  }
+  const [c0, c1] = resampleLid(u => creaseOpen(u) - (1 - o) * 4 * D, lidCrY);
+  gl.useProgram(skinProg.p);
+  const k = skinProg.u;
+  gl.uniformMatrix4fv(k.u_v, false, V); gl.uniformMatrix4fv(k.u_pr, false, P);
+  gl.uniform3fv(k.u_bg, bgCol); gl.uniform3f(k.u_sh, 0.78, 0.7, 0.63);
+  gl.uniform1fv(k['u_up[0]'], lidUpY); gl.uniform1fv(k['u_cr[0]'], lidCrY); gl.uniform4f(k.u_lx, x0, x1, c0, c1);
+  gl.uniform1f(k.u_amt, STYLE === 'sharingan' ? sstep(0.18, 0.5, DRAW.p) : 0); gl.uniform1f(k.u_fa, sstep(0.18, 0.5, DRAW.p));
+  gl.uniform4f(k.u_ell, RX, RY, RZ, SX);
+  gl.uniform3f(k.u_cam, -(V[0] * V[12] + V[1] * V[13] + V[2] * V[14]), -(V[4] * V[12] + V[5] * V[13] + V[6] * V[14]), -(V[8] * V[12] + V[9] * V[13] + V[10] * V[14]));
+  for (const m of lids) { gl.bindVertexArray(m.vao); gl.drawElements(gl.TRIANGLES, m.count, gl.UNSIGNED_INT, 0); }
+  gl.bindVertexArray(null);
+}
+
+// extra strokes only the marker style has: a brushy eyebrow
+// ─── Eyebrow ─────────────────────────────────────────────────────────────────
+// The brow follows the same live state as the lids, so every mood moves it:
+// startled lifts it, sad raises and pinches the inner end, a smile lifts it a touch,
+// a squint lowers it, flirty arches it, sleepy hoists it to keep the eyes open.
+let BROW_ON = true, BROW_HAIRS = [];
+function buildBrowHairs() {
+  let r = 11; const rand = () => (r = (r * 16807) % 2147483647) / 2147483647;
+  BROW_HAIRS = [];
+  for (let i = 0; i < EYE.brow.hairs; i++) {
+    const t = Math.pow((i + rand()) / EYE.brow.hairs, 0.9);
+    BROW_HAIRS.push({ t, v: rand() - 0.5, a: (rand() - 0.5) * 14 * D, L: 0.8 + 0.4 * rand(), w: 0.8 + 0.5 * rand(), c: (rand() - 0.5) * 0.3 });
+  }
+}
+function browAt(t, v = 0) {   // point on the brow: t head→tail, v across its thickness (-0.5..0.5)
+  const B = EYE.brow, br = pv('brow'), arch = pv('arch');
+  const x = mix(B.x0, B.x1, t) + 0.05 * SAD * (1 - t) - 0.1 * ANG * (1 - t);   // sad: the inner end pinches in; angry: the brows knit toward the nose
+  const lift = 0.12 * WIDE + 0.03 * Math.max(0, SM) - 0.06 * SQ + 0.12 * br + GY * 0.25;
+  const y = B.y + (B.arch + 0.1 * arch) * (1 - 0.55 * Math.max(0, ANG)) * Math.sin(Math.PI * Math.pow(t, Math.log(0.5) / Math.log(B.peak))) - B.drop * t * t
+    + lift + 0.16 * SAD * Math.pow(1 - t, 1.5) - 0.04 * SAD * t - 0.05 * arch * (1 - t)
+    - ANG * (0.15 + 0.36 * Math.pow(1 - t, 1.3) - 0.12 * t)   // angry: knitted down hard at the inner end
+    + v * mix(B.th[0], B.th[1], Math.pow(t, 0.8));
+  return [x, y, B.z - B.wrap * x * x];
+}
+function drawBrow() {
+  if (!BROW_ON || STYLE === 'paint') return;   // (face paint covers the brow)
+  if (STYLE !== 'ink') {   // bold, brushy strokes (marker), sleek tapered ones (anime)
+    GRP = 'brow';
+    const strokes = isCel() ? [[0, 0, 1, 8]] : [[0, 0, 0.88, 8], [0.4, 0.1, 1, 5.5], [-0.35, 0.03, 0.66, 5]];
+    for (const [dv, t0, t1, wd] of strokes) {
+      const pts = [];
+      for (let i = 0; i <= 30; i++) pts.push(browAt(mix(t0, t1, i / 30), dv));
+      pushLine(pts, wd, 1, s => mix(1, 0.35, s));
+    }
+    return;
+  }
+  // ink: individual hairs — upright at the head, sweeping outward along the body, down at the tail
+  GRP = 'browHair';
+  for (const h of BROW_HAIRS) {
+    const base = browAt(h.t, h.v * 0.9), ahead = browAt(Math.min(1, h.t + 0.02), h.v * 0.9);
+    const along = nrm(sub(ahead, base));
+    const ang = mix(70 * D, 16 * D, sstep(0, 0.32, h.t)) - 28 * D * sstep(0.62, 1, h.t) + h.a;
+    const dir = nrm(add(scl(along, Math.cos(ang)), [0, Math.sin(ang), 0]));
+    const perp = nrm(cross([0, 0, 1], dir)), L = mix(0.17, 0.1, h.t) * h.L, pts = [];
+    for (let k = 0; k <= 4; k++) { const q = k / 4; pts.push(add(add(base, scl(dir, L * q)), scl(perp, L * h.c * q * q))); }
+    pushLine(pts, 1.25 * h.w, 0.82, q => 1 - 0.75 * q);
+  }
+}
+
+// ── colour blobs: screen-sized quads with a ragged, streaky marker fill ─────────
+const blobProg = prog(`#version 300 es
+in vec3 a_c; in vec2 a_l, a_sz; in float a_rot, a_seed, a_scr; in vec4 a_col;
+uniform mat4 u_v, u_pr; uniform vec2 u_res;
+out vec2 v_l; out vec4 v_col; out float v_seed;
+void main() {
+  vec4 c = a_scr > .5 ? vec4(a_c.xy, 0., 1.) : u_pr * u_v * vec4(a_c, 1.);
+  float cs = cos(a_rot), sn = sin(a_rot);
+  vec2 o = a_l * a_sz; o = vec2(cs * o.x - sn * o.y, sn * o.x + cs * o.y);
+  c.xy += o / (u_res * .5) * c.w;
+  v_l = a_l; v_col = a_col; v_seed = a_seed;
+  gl_Position = c;
+}`, `#version 300 es
+precision highp float;
+in vec2 v_l; in vec4 v_col; in float v_seed; out vec4 o;
+float h(float n) { return fract(sin(n * 12.9898 + v_seed * 78.233) * 43758.5453); }
+float vn(float x, float per) {
+  float i = floor(x), f = fract(x); f = f * f * (3. - 2. * f);
+  return mix(h(mod(i, per)), h(mod(i + 1., per)), f);
+}
+void main() {
+  vec2 p = v_l;
+  float ang = atan(p.y, p.x) / 6.2832 + .5;
+  float rr = .78 + .16 * vn(ang * 7., 7.) + .1 * vn(ang * 23., 23.);   // ragged outline
+  float r = length(p);
+  float a = smoothstep(rr, rr - .025, r);
+  // marker texture: bristle streaks along the stroke, dry gaps, and a wetter, darker rim
+  float st = .45 * vn(p.x * 9. + 3., 1e4) + .35 * vn(p.x * 27. + 7., 1e4);
+  float dry = smoothstep(.55, .8, vn(p.x * 14. + p.y * 1.5, 1e4)) * smoothstep(.2, .9, abs(p.y));
+  a *= .9 - .45 * st - .5 * dry + .3 * smoothstep(rr - .3, rr - .03, r);
+  o = vec4(v_col.rgb, clamp(a, 0., 1.) * v_col.a);
+}`);
+const BSTRIDE = 15;
+let bv = new Float32Array(BSTRIDE * 4 * 256), bi = new Uint32Array(6 * 256), nb = 0;
+const blobVAO = gl.createVertexArray(), blobVBO = gl.createBuffer(), blobIBO = gl.createBuffer();
+gl.bindVertexArray(blobVAO);
+gl.bindBuffer(gl.ARRAY_BUFFER, blobVBO);
+gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, blobIBO);
+[['a_c', 3, 0], ['a_l', 2, 3], ['a_sz', 2, 5], ['a_rot', 1, 7], ['a_seed', 1, 8], ['a_scr', 1, 9], ['a_col', 4, 10]].forEach(([n, sz, off]) => {
+  const loc = gl.getAttribLocation(blobProg.p, n);
+  if (loc < 0) return;
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, sz, gl.FLOAT, false, BSTRIDE * 4, off * 4);
+});
+gl.bindVertexArray(null);
+function blob(c, scr, sx, sy, rot, col, alpha, seed) {
+  if (alpha <= 0.01) return;
+  if ((nb + 1) * 4 * BSTRIDE > bv.length) { const g = new Float32Array(bv.length * 2); g.set(bv); bv = g; const gi = new Uint32Array(bi.length * 2); gi.set(bi); bi = gi; }
+  const v0 = nb * 4;
+  [[-1, -1], [1, -1], [1, 1], [-1, 1]].forEach(([lx, ly], k) => {
+    const q = (v0 + k) * BSTRIDE;
+    bv.set([c[0], c[1], c[2] || 0, lx, ly, sx * pxScale, sy * pxScale, rot, seed, scr ? 1 : 0, col[0], col[1], col[2], alpha], q);
+  });
+  bi.set([v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3], nb * 6);
+  nb++;
+}
+function flushBlobs(V, P, W, H) {
+  if (!nb) return;
+  gl.useProgram(blobProg.p);
+  gl.uniformMatrix4fv(blobProg.u.u_v, false, V); gl.uniformMatrix4fv(blobProg.u.u_pr, false, P);
+  gl.uniform2f(blobProg.u.u_res, W, H);
+  gl.bindVertexArray(blobVAO);
+  gl.bindBuffer(gl.ARRAY_BUFFER, blobVBO); gl.bufferData(gl.ARRAY_BUFFER, bv.subarray(0, nb * 4 * BSTRIDE), gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, blobIBO); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, bi.subarray(0, nb * 6), gl.DYNAMIC_DRAW);
+  gl.drawElements(gl.TRIANGLES, nb * 6, gl.UNSIGNED_INT, 0);
+  gl.bindVertexArray(null);
+  nb = 0;
+}
+
+// ── flat iris / pupil fills on the eyeball (depth-tested, so the lids hide them) ──
+const fillProg = prog(`#version 300 es
+in vec3 a_p; uniform mat4 u_v, u_pr;
+void main() { gl_Position = u_pr * u_v * vec4(a_p, 1.); }`, `#version 300 es
+precision mediump float; uniform vec4 u_col; out vec4 o; void main() { o = u_col; }`);
+const fillVAO = gl.createVertexArray(), fillVBO = gl.createBuffer();
+gl.bindVertexArray(fillVAO);
+gl.bindBuffer(gl.ARRAY_BUFFER, fillVBO);
+{ const loc = gl.getAttribLocation(fillProg.p, 'a_p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 12, 0); }
+gl.bindVertexArray(null);
+const FN = 64, FB = 6, fanBuf = new Float32Array(FN * FB * 6 * 3);
+function fan(gx, gy, rad, s, ph, col) {   // a wobbly disc on the eyeball (in bands, so it hugs the sphere)
+  let k = 0;
+  const pt = (i, j) => { const b = i / FN * 2 * Math.PI, rr = rad * j / FB * (1 + 0.05 * Math.sin(3 * b + ph) + 0.03 * Math.sin(7 * b + ph * 2.3));
+                         return scl(look(sph(rr, b), gx, gy), s); };
+  const put = p => { fanBuf[k++] = p[0]; fanBuf[k++] = p[1]; fanBuf[k++] = p[2]; };
+  for (let j = 0; j < FB; j++) for (let i = 0; i < FN; i++) {
+    const a = pt(i, j), b = pt(i + 1, j), c = pt(i, j + 1), d = pt(i + 1, j + 1);
+    put(a); put(c); put(d); put(a); put(d); put(b);
+  }
+  gl.bufferData(gl.ARRAY_BUFFER, fanBuf, gl.DYNAMIC_DRAW);
+  gl.uniform4f(fillProg.u.u_col, ...col);
+  gl.drawArrays(gl.TRIANGLES, 0, FN * FB * 6);
+}
+
+// marker dabs anchored to the lids (so they ride along with blinks and smiles)
+const DABS = [
+  ['lo', 0.04, -1, 22, 18, 'red', 0.9], ['lo', 0.45, -11, 75, 38, 'pink', 0.55], ['lo', 0.72, -6, 38, 26, 'violet', 0.75],
+  ['lo', 0.28, -5, 30, 20, 'lav', 0.7], ['up', 0.55, 13, 62, 24, 'yellow', 0.6], ['up', 0.86, 5, 34, 22, 'violet', 0.7],
+  ['up', 0.2, 9, 22, 18, 'red', 0.85], ['lo', 0.96, -3, 28, 20, 'cyan', 0.7], ['up', 1.04, 1, 26, 18, 'orange', 0.75],
+  ['lo', 0.6, -17, 30, 22, 'lav', 0.5],
+];
+const CONFETTI = ['violet', 'red', 'yellow', 'cyan', 'pink', 'blue', 'orange', 'lav'];
+function markerPaint(V, P, W, H, o) {
+  gl.disable(gl.DEPTH_TEST);
+  const st = WB.seed, J = WB.jit, reveal = sstep(0.2, 0.75, DRAW.p);
+  const R = (a, b) => hash(a * 5.31 + b * 0.77, st * 2.17 + b);
+  // flat iris + pupil, painted a little out of register with the ink
+  gl.useProgram(fillProg.p);
+  gl.uniformMatrix4fv(fillProg.u.u_v, false, V); gl.uniformMatrix4fv(fillProg.u.u_pr, false, P);
+  gl.bindVertexArray(fillVAO); gl.bindBuffer(gl.ARRAY_BUFFER, fillVBO);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  const jx = (R(1, 1) - 0.5) * 1.8 * J * D, jy = (R(2, 2) - 0.5) * 1.8 * J * D, fa = sstep(0.25, 0.5, DRAW.p);
+  const ic = EYE.iris || PAL.cyan;
+  fan(EGX + jx, EGY + jy, IR * 0.98, 1.002, R(3, 3) * 6, [ic[0], ic[1], ic[2], 0.88 * fa]);
+  fan(EGX + jx * 0.6, EGY + jy * 0.6, PR0 * PK * 0.92, 1.004, R(4, 4) * 6, [...PAL.black, 0.95 * fa]);
+  gl.bindVertexArray(null);
+  gl.disable(gl.DEPTH_TEST);
+
+  // dabs of colour around the eye, plus a few that flicker in and out every frame
+  for (let i = 0; i < DABS.length; i++) {
+    const [lid, u, dph, sx, sy, col, al] = DABS[i];
+    const ph = (lid === 'up' ? upAt(u, o) : loAt(u, o)) + dph * D + (R(i, 11) - 0.5) * 1.5 * J * D;
+    const p = surf(thAt(u + (R(i, 12) - 0.5) * 0.02 * J), ph, 1.01);
+    blob(p, false, sx * (1 + 0.15 * J * (R(i, 13) - 0.5)), sy * (1 + 0.15 * J * (R(i, 14) - 0.5)), hash(i * 9.1, 3.3) * 3 + (R(i, 15) - 0.5) * 0.3 * J, PAL[col], al * reveal, i * 1.7 + (st % 4));
+  }
+  for (let i = 0; i < 2 + 3 * J; i++) {   // flickering confetti dabs
+    const u = R(i, 21) * 1.2 - 0.1, up = R(i, 22) < 0.5;
+    const ph = (up ? upAt(clamp(u, 0, 1), o) + (4 + 14 * R(i, 23)) * D : loAt(clamp(u, 0, 1), o) - (3 + 16 * R(i, 23)) * D);
+    blob(surf(thAt(u), ph, 1.01), false, 10 + 16 * R(i, 24), 8 + 12 * R(i, 25), R(i, 26) * 3,
+         PAL[CONFETTI[Math.floor(R(i, 27) * CONFETTI.length)]], 0.8 * reveal, R(i, 28) * 20);
+  }
+  // a white highlight dab over the pupil (hidden while the lid is down)
+  if (CATCH.length) {
+    const c = look(CATCH[0].dir, EGX * 0.5, EGY * 0.5);
+    const hv = sstep(0.6, 0.9, o * LO) * fa;
+    blob(c, false, 15, 12, R(5, 5) * 3, PAL.white, hv, 3); blob(c, false, 11, 9, R(6, 5) * 3, PAL.white, hv, 5);
+  }
+  flushBlobs(V, P, W, H);
+}
+
+// ─── Lines that move with the lids ───────────────────────────────────────────
+function along(fn, u0, u1, n, s = 1) {
+  const a = [];
+  for (let i = 0; i < n; i++) { const u = mix(u0, u1, i / (n - 1)); a.push(surf(thAt(u), fn(u), s)); }
+  return a;
+}
+function rotAbout(v, axis, ang) {   // Rodrigues
+  const c = Math.cos(ang), s = Math.sin(ang);
+  return add(add(scl(v, c), scl(cross(axis, v), s)), scl(axis, dot(axis, v) * (1 - c)));
+}
+
+let EGX = 0, EGY = 0, PK = 1;   // eyeball rotation (gaze + blink roll) and pupil size
+function drawIris() {
+  // pupil dilation stretches the iris fibres between pupil and limbus, like a real iris
+  const PR = PR0 * PK, remap = a => a <= PR0 ? a * PK : PR + (a - PR0) * (IR - PR) / (IR - PR0);
+  // the catchlight is a reflection of a fixed light, so it moves only half as far as the eye
+  const grow = 1 + 0.4 * SPARK;   // sparkly (cute) eyes: bigger, brighter highlights
+  const cls = CATCH.map(c => ({ d: look(c.dir, EGX * 0.5, EGY * 0.5), r: c.r * grow }));
+  const cuts = cls.map(c => Math.cos(c.r * 1.3)), inCatch = p => cls.some((c, i) => dot(p, c.d) > cuts[i]);
+  for (const l of IRIS) {
+    GRP = l.closed ? 'ring' : 'fibre';
+    const pts = l.ab.map(([a, b]) => look(sph(remap(a), b), EGX, EGY));
+    const runs = []; let cur = [], cut = false;
+    for (const p of pts) {
+      if (inCatch(p)) { cut = true; if (cur.length > 1) runs.push(cur); cur = []; }
+      else cur.push(p);
+    }
+    if (cur.length > 1) runs.push(cur);
+    if (!cut) { pushLine(pts, l.w, l.a, l.prof, l.closed); continue; }
+    if (l.closed && runs.length > 1) runs[0] = runs.pop().concat(runs[0]);
+    for (const r of runs) pushLine(r, l.w, l.a, l.closed ? tap(0.1, 0.1, 0.4) : l.prof);
+  }
+  const highlight = (c, rad, w, a) => {
+    const v1 = nrm(cross(c, [0, 1, 0])), v2 = cross(v1, c), r = [];
+    for (let i = 0; i <= 32; i++) {
+      const t = i / 32 * 2 * Math.PI;
+      r.push(nrm(add(scl(c, Math.cos(rad)), scl(add(scl(v1, Math.cos(t)), scl(v2, Math.sin(t))), Math.sin(rad)))));
+    }
+    pushLine(r, w, a, flat, true);
+  };
+  GRP = 'glint';
+  for (const c of cls) highlight(c.d, c.r, 1.3, 0.9);
+  // watery or sparkly eyes pick up a second, smaller highlight (and a tiny third when sparkly)
+  const h2 = Math.max(sstep(0.05, 0.6, WET), sstep(0.05, 0.6, SPARK));
+  if (h2 > 0.01) highlight(look(CL2, EGX * 0.5, EGY * 0.5), 0.024 * (1 + 0.3 * SPARK), 1, 0.8 * h2);
+  if (SPARK > 0.05) highlight(look(CL3, EGX * 0.5, EGY * 0.5), 0.011, 0.9, 0.8 * sstep(0.05, 0.6, SPARK));
+}
+const CL3 = nrm(sph(0.26, 18 * D));
+const CL2 = nrm(sph(0.3, 215 * D));
+
+function drawTear() {
+  if (!tear) return;
+  GRP = 'tear';
+  const e = now - tear.t0, slide = Math.max(0, e - 1.9);
+  // where the drop is at slide-time τ: accelerating down the cheek with a slight wander
+  const pos = tt => [thAt(tear.u) + (1.5 * Math.sin(tt * 2 + tear.wob) * sstep(0, 1, tt) + tear.side * tt) * D,
+                     loAt(tear.u, 1) - 1.2 * D - 3 * D * Math.pow(tt, 1.6)];
+  if (slide > 0) {   // wet trail
+    const trail = [];
+    for (let i = 0; i <= 24; i++) { const [th, ph] = pos(slide * i / 24); trail.push(surf(th, ph, 1.004)); }
+    pushLine(trail, 0.9, 0.45 * (1 - sstep(4, 9, e)), tap(0.1, 0.2, 0.3));
+  }
+  const [th, ph] = pos(slide), f = frameAt(th, ph), c = surf(th, ph, 1.006);
+  const r = 0.045 * sstep(0, 1.6, e) * (1 - 0.3 * sstep(0, 3, slide)), a = 0.85 * (1 - sstep(3.5, 5, slide));
+  if (r > 0.002 && a > 0.01) {
+    const drop = [], hl = [];
+    for (let i = 0; i <= 40; i++) {   // teardrop: round at the bottom, pointed toward the lid
+      const t = i / 40 * 2 * Math.PI, x = Math.sin(t) * Math.sin(t / 2), y = Math.cos(t) * 1.35 - 0.35;
+      drop.push(add(c, add(scl(f.al, x * r), scl(f.up, y * r))));
+    }
+    for (let i = 0; i <= 8; i++) { const t = mix(2.3, 3.4, i / 8); hl.push(add(c, add(scl(f.al, Math.cos(t) * r * 0.45), scl(f.up, (Math.sin(t) * 0.45 - 0.55) * r)))); }
+    pushLine(drop, 1.2, a, flat, true);
+    pushLine(hl, 0.8, a * 0.7, tap(0.3, 0.3, 0.2));
+  }
+  if (e > 2 && slide > 6) tear = null;
+}
+
+function buildLines(o) {
+  nv = ni = 0;
+  for (const k in GC) { GCP[k] = GC[k]; GC[k] = 0; }
+  for (const k in MKG) MKG[k] = 0;
+  MKN = 0;
+  drawIris();
+
+  // lower lid: margin, ledge, faint under-eye fold
+  GRP = 'lidLo';
+  pushLine(along(u => loAt(u, o), 0, 1, 80), 1.7, 0.85, tap(0.15, 0.1, 0.35));
+  GRP = 'extra';
+  pushLine(along(u => loAt(u, o) - 1.8 * D, 0.12, 0.92, 60), 0.9, 0.35, tap(0.3, 0.3, 0.1));
+  pushLine(along(u => loAt(u, o) - (10 - 2 * SM) * D * bump(u, 0.55, 0.8) - 2 * D, 0.28 - 0.08 * SM, 0.82 + 0.08 * SM, 50),
+    0.8 + 0.5 * SM, 0.16 + 0.34 * SM, tap(0.4, 0.4, 0));
+  const CF = Math.min(1.4, SM * (1 + 0.7 * (1 - o)) + SQ * 0.5);   // crow's feet: smiling squeeze deepens them
+  if (CF > 0.01) {   // second cheek fold + crow's feet at the outer corner
+    pushLine(along(u => loAt(u, o) - 17 * D * bump(u, 0.55, 0.8) - 4 * D, 0.38, 0.8, 40), 0.7, Math.min(0.4, 0.22 * CF), tap(0.4, 0.4, 0));
+    const c = surf(TH_OUT, PH_OUT), out = nrm([1, 0, -0.45]);
+    for (const [k, len] of [[-1, 0.3], [0, 0.4], [1, 0.26]]) {
+      const start = add(add(c, scl(out, 0.09)), [0, k * 0.05, 0]), pts = [];
+      for (let i = 0; i <= 10; i++) {
+        const t = i / 10;
+        pts.push(add(start, add(scl(out, t * len * CF), [0, (k * 0.32 * t - 0.06 * t * t) * len * CF, 0])));
+      }
+      pushLine(pts, 1.2, Math.min(0.85, 0.65 * CF), tap(0.3, 0.5, 0.1));
+    }
+  }
+
+  // inner-corner caruncle
+  {
+    const u0 = 0.075, top = upAt(u0, o), bot = loAt(u0, o), pts = [];
+    for (let i = 0; i <= 16; i++) {
+      const s = i / 16;
+      pts.push(surf(thAt(u0 - 0.025) + 3.5 * D * Math.sin(Math.PI * s), mix(top, bot, s)));
+    }
+    pushLine(pts, 1.1, 0.7 * sstep(0.2, 0.7, o), tap(0.3, 0.3, 0.3));
+  }
+
+  GRP = 'crease';
+  // crease: flattens and slips down a little as the lid closes
+  pushLine(along(u => creaseOpen(u) - (1 - o) * 4 * D, 0.06, 0.97, 70), 1.6, CREASE_A * mix(0.3, 0.8, o * Math.sqrt(LO)), tap(0.3, 0.25, 0));
+
+  GRP = 'extra';
+  // tear film along the lower lid when the eye is watery
+  if (WET > 0.05) pushLine(along(u => loAt(u, o) + 1.3 * D, 0.2, 0.85, 50), 0.8, 0.45 * sstep(0.05, 0.8, WET) * o, tap(0.3, 0.3, 0));
+  drawTear();
+
+  GRP = 'lidUp';
+  // upper lid margin
+  if (isCel()) {
+    pushLine(along(u => upAt(u, o) - 24 * D * Math.max(0, u - 1), 0.02, 1.09, 100), 3.4, 1);
+    pushLine(along(u => upAt(u, o) + 1.6 * D * sstep(0.2, 0.7, u) * o - 24 * D * Math.max(0, u - 1), 0.25, 1.08, 90), 3.4, 1, s => Math.sin(Math.PI * Math.pow(s, 0.7)) * 0.9);
+  }
+  else pushLine(along(u => upAt(u, o), 0, 1, 90), 3.4, 1, tap(0.18, 0.1, 0.3));
+
+  if (isCel()) { if (STYLE !== 'sharingan') animeLashes(o); drawBrow(); return; }
+  GRP = 'lashLo';
+  // lower lashes
+  for (const L of LOWER_LASHES) {
+    const f = frameAt(thAt(L.u), loAt(L.u, o) - 0.8 * D), pts = [];
+    for (let k = 0; k <= 6; k++) {
+      const s = k / 6;
+      pts.push(add(f.p, scl(add(add(scl(f.n, 0.8 * s), scl(f.up, -(EYE.lower.down * s + 0.25 * s * s))), scl(f.al, L.sweep * s)), L.L)));
+    }
+    pushLine(pts, EYE.lower.w * L.w, EYE.lower.a, s => 1 - 0.8 * s);
+  }
+
+  GRP = 'lashUp';
+  // upper lashes: the frame rolls down with the lid so they point downward when shut
+  const roll = (1 - o * (1 - 0.6 * (1 - LO))) * 60 * D;   // heavy lids tip the lashes down too
+  for (const L of UPPER_LASHES) {
+    const f = frameAt(thAt(L.u), upAt(L.u, o) + L.row * 0.7 * D);
+    const n = rotAbout(f.n, f.al, roll), up = rotAbout(f.up, f.al, roll);
+    const base = add(f.p, scl(f.n, 0.004)), pts = [];
+    for (let k = 0; k <= 10; k++) {
+      const s = k / 10;
+      const v = add(add(scl(n, 0.95 * s), scl(up, -0.22 * s + L.curl * s * s)), scl(f.al, L.sweep * (s + 0.4 * s * s) + L.cl / L.L * s * s * 0.5));
+      pts.push(add(base, scl(v, L.L)));
+    }
+    pushLine(pts, EYE.upper.w * L.w, EYE.upper.a, s => 1 - 0.88 * s);
+  }
+  drawBrow();
+}
+
+let now = 0;   // animation clock (seconds)
+// ─── Behaviour ────────────────────────────────────────────────────────────────
+// Each expression is a little "mood" that keeps choosing what to do next — with
+// random picks, durations and intensities — so it never settles into a loop.
+const noise = (t, k) => (Math.sin(t + k * 12.9) + 0.6 * Math.sin(t * 1.73 + k * 4.1) + 0.35 * Math.sin(t * 2.91 + k * 7.7)) / 1.95;
+const expRand = mean => -Math.log(1 - rnd() * 0.97) * mean;
+const rr = (a, b) => a + (b - a) * rnd();
+function pick(...opts) {   // pick(['a', weight], ['b', weight], …)
+  let s = 0; for (const [, w] of opts) s += w;
+  let r = rnd() * s;
+  for (const [v, w] of opts) if ((r -= w) <= 0) return v;
+  return opts[opts.length - 1][0];
+}
+
+// Pose channels: targets the moods steer; each eases toward its target along an
+// S-curve (two cascaded smoothers) with its own time constant.
+const pose = {};
+for (const [n, v] of [['lo', 1], ['sad', 0], ['wide', 0], ['sq', 0], ['wet', 0], ['qv', 0], ['hp', 0], ['hr', 0], ['pup', 0], ['spark', 0], ['brow', 0], ['arch', 0], ['ang', 0]])
+  pose[n] = { v, m: v, t: v, tau: 0.5 };
+const tw = (n, target, tau = 0.5) => { pose[n].t = target; pose[n].tau = Math.max(0.01, tau); };
+const pv = n => pose[n].v;
+function stepPose(dt) {
+  for (const k in pose) {
+    const c = pose[k], a = 1 - Math.exp(-dt * 2 / c.tau);
+    c.m += (c.t - c.m) * a; c.v += (c.m - c.v) * a;
+  }
+}
+
+// Timed actions inside an episode (on the animation clock, so pausing is safe).
+let Q = [];
+const at = (t, fn) => Q.push({ t, fn });
+function runQ(t) {
+  if (!Q.length) return;
+  Q.sort((a, b) => a.t - b.t);
+  while (Q.length && Q[0].t <= t) Q.shift().fn(t);
+}
+
+// How gaze and blinks behave by default in the current mood.
+const style = {};
+function setStyle(o) {
+  Object.assign(style, { home: [0, 0], awayP: 0.15, awayAmp: [8, 22], awayDY: 1.5 * D, fix: 0.9, drift: 1, sacc: 1,
+                         mouth: true, mouthP: 0.1, bMean: 2.2, bSpeed: 1, bHold: 0, bSoft: false, bDouble: 0.1, onBlink: null }, o);
+}
+setStyle({});
+
+// Blinks: irregular spacing, varied speed, some partial, now and then a double.
+let blinkCur = null, nextBlink = 1 + rnd() * 2;
+// soft: languid ease in and out (sultry), and the lids reopen more slowly than they close
+function blink(t, depth = 1, speed = 1, hold = 0, soft = false) {
+  if (blinkCur) return;
+  blinkCur = { t0: t, c: (0.07 + 0.035 * rnd()) / speed, h: (depth < 1 ? 0.01 : 0.025 + 0.05 * rnd()) / speed + hold,
+               op: (0.16 + 0.1 * rnd()) / speed * (soft ? 1.6 : 1), depth, soft,
+               again: !soft && depth === 1 && hold === 0 && rnd() < style.bDouble };
+}
+function blinkO(t) {
+  if (!blinkCur) {
+    if (anim === 'none' || t < nextBlink) return 1;
+    blink(t, rnd() < 0.15 ? rr(0.4, 0.75) : 1, style.bSpeed * rr(0.85, 1.15), style.bHold * rnd(), style.bSoft);
+    if (style.onBlink) style.onBlink(t, blinkCur);
+  }
+  const b = blinkCur, e = t - b.t0;
+  let c;
+  if (e < b.c) { const p = e / b.c; c = b.soft ? p * p * (3 - 2 * p) : p * p; }
+  else if (e < b.c + b.h) c = 1;
+  else if (e < b.c + b.h + b.op) { const p = (e - b.c - b.h) / b.op; c = b.soft ? 1 - p * p * (3 - 2 * p) : Math.pow(1 - p, 2.4); }
+  else { blinkCur = null; nextBlink = b.again ? t + 0.12 : t + 0.8 + expRand(style.bMean); return 1; }
+  return 1 - b.depth * c;
+}
+
+// Gaze: fixations on "the other person" (between their eyes, sometimes the mouth),
+// drift, quick saccades with a small overshoot, slow glides, the odd look away.
+// Moods can take over with lookTo(), which pauses the autonomous scanning.
+const gz = { cx: 0, cy: 0, x: 0, y: 0, vx: 0, vy: 0, s: null, g: null, next: 0.8, away: false, until: 0, side: 1, hold: 0 };
+function saccade(t, tx, ty) {
+  const A = Math.hypot(tx - gz.cx, ty - gz.cy) / D;
+  gz.g = null;
+  gz.s = { t0: t, fx: gz.cx, fy: gz.cy, tx, ty, dur: (0.025 + 0.0024 * A) / style.sacc };
+  if (A > 9 && rnd() < 0.4) blink(t);   // big gaze shifts often come with a blink
+}
+function glide(t, tx, ty, dur) { gz.s = null; gz.g = { t0: t, fx: gz.cx, fy: gz.cy, tx, ty, dur }; }
+function lookTo(t, x, y, hold, how = 'saccade', dur = 0.5) {
+  gz.away = false; gz.hold = t + hold;
+  if (how === 'glide') glide(t, x, y, dur); else saccade(t, x, y);
+}
+const contact = () => [style.home[0] + gz.side * 0.8 * D + (rnd() - 0.5) * 0.4 * D, style.home[1] + (rnd() - 0.5) * 0.4 * D];
+function updateGaze(t, dt) {
+  const alive = anim === 'alive' ? 1 : 0;
+  if (!alive) { gz.s = gz.g = null; gz.cx = style.home[0]; gz.cy = style.home[1]; gz.away = false; }
+  else if (gz.s || gz.g) {
+    const m0 = gz.s || gz.g, p = clamp((t - m0.t0) / m0.dur, 0, 1), m = p * p * p * (10 - 15 * p + 6 * p * p);
+    gz.cx = mix(m0.fx, m0.tx, m); gz.cy = mix(m0.fy, m0.ty, m);
+    if (p >= 1) gz.s = gz.g = null;
+  } else if (REACT.on && REACT.inside && !REACT.sleep && t >= REACT.busy && t >= gz.next && (t >= gz.hold || t - REACT.moved < 0.6)) {
+    // reactive: look at the cursor; near the middle, that means holding eye contact with you
+    const [x, y] = REACT.near ? contact() : [REACT.tx + (rnd() - 0.5) * 0.6 * D, REACT.ty + (rnd() - 0.5) * 0.6 * D];
+    gz.away = false; gz.hold = 0;
+    if (Math.hypot(x - gz.cx, y - gz.cy) > (REACT.near ? 0.5 : 1.6) * D) saccade(t, x, y);
+    gz.next = t + (REACT.near ? 0.4 + expRand(0.7) : rr(0.08, 0.16));
+  } else if (t >= gz.next && t >= gz.hold) {
+    const [hx, hy] = style.home;
+    if (gz.away && t >= gz.until) {                                   // come back
+      gz.away = false; saccade(t, ...contact());
+      gz.next = t + 0.5 + expRand(style.fix);
+    } else if (!gz.away && rnd() < style.awayP) {                     // glance away
+      gz.away = true;
+      const ang = rnd() * 2 * Math.PI, A = rr(...style.awayAmp) * D;
+      saccade(t, hx + Math.cos(ang) * A, hy + Math.sin(ang) * A * 0.6 + style.awayDY);
+      gz.until = t + rr(0.6, 2.6);
+      gz.next = t + rr(0.4, 1.2);
+    } else if (gz.away) {                                              // re-fixate while away
+      saccade(t, gz.cx + (rnd() - 0.5) * 3 * D, gz.cy + (rnd() - 0.5) * 2 * D);
+      gz.next = t + rr(0.3, 1.1);
+    } else {                                                           // scan their face
+      if (rnd() < 0.45) gz.side = -gz.side;
+      const mouth = style.mouth && rnd() < style.mouthP, [x, y] = contact();
+      saccade(t, x, y - (mouth ? 4.5 * D : 0));
+      gz.next = t + 0.3 + expRand(style.fix);
+    }
+  }
+  const tx = gz.cx + alive * style.drift * 0.25 * D * noise(t * 0.9, 1), ty = gz.cy + alive * style.drift * 0.2 * D * noise(t * 0.8, 2);
+  const w = 90, z = 0.55, n = Math.ceil(dt / 0.002), h = dt / n;   // slight overshoot after saccades
+  for (let i = 0; i < n; i++) {
+    gz.vx += ((tx - gz.x) * w * w - 2 * z * w * gz.vx) * h; gz.x += gz.vx * h;
+    gz.vy += ((ty - gz.y) * w * w - 2 * z * w * gz.vy) * h; gz.y += gz.vy * h;
+  }
+}
+
+// Smile: a spring toward smT plus short "amused" pulses; SQ (squint) follows.
+let smT = 0, smV = 0, pulses = [];
+const pulse = (t, amp) => pulses.push({ t0: t, amp });
+function updateSmile(t, dt) {
+  let ps = 0;
+  pulses = pulses.filter(p => t - p.t0 < 3);
+  for (const p of pulses) { const e = t - p.t0; if (e >= 0) ps += p.amp * (e < 0.18 ? e / 0.18 : Math.exp(-(e - 0.18) / 0.5)); }
+  const target = smT * (1 + (anim === 'alive' ? 0.05 * noise(t * 0.4, 9) : 0)) + ps;
+  const w = 8, z = 0.65, n = Math.ceil(dt / 0.004), h = dt / n;
+  for (let i = 0; i < n; i++) { smV += ((target - SM) * w * w - 2 * z * w * smV) * h; SM += smV * h; }
+  SQ = Math.max(0, pv('sq') + 0.12 * Math.max(0, SM) + 0.8 * ps);
+}
+
+// Tears (sad): a drop swells at the lower lid, then runs down the cheek.
+let tear = null;
+const spawnTear = t => { if (!tear) tear = { t0: t, u: rr(0.55, 0.78), wob: rr(0, 6), side: rr(-1, 1) }; };
+
+// a quick eyebrow flash (a friendly "oh, hi") — up fast, down a little slower
+const browFlash = (t, amp = 0.6) => { const b = pose.brow.t; tw('brow', b + amp, 0.07); at(t + rr(0.25, 0.45), () => tw('brow', b, 0.35)); };
+const slowBlink = t => { blink(t, 1, 0.42, rr(0.15, 0.3), true); pulse(t + 0.3, 0.12); };
+// batting the lashes: two or three quick, shallow flutters
+const flutter = t => { const n = rnd() < 0.6 ? 2 : 3; for (let i = 0; i < n; i++) at(t + i * rr(0.2, 0.26), t => blink(t, rr(0.45, 0.7), 1.4)); pulse(t + 0.1, 0.12); };
+// after a sultry blink the lids linger a little lower before lifting back
+function sultryBlink(t, b) {
+  const lo = pose.lo.t, back = b.c + b.h + b.op;
+  pulse(t + b.c, 0.06);
+  at(t + back * 0.8, () => tw('lo', Math.max(0.3, lo - rr(0.06, 0.12)), 0.15));
+  at(t + back + rr(0.3, 0.6), () => { if (pose.lo.t < lo) tw('lo', lo, 0.6); });
+}
+let st = '', lastEp = '', firstWell = 0, lastDesire = -10;
+let angLvl = 0.55, angN = 0;   // angry: how worked up it is, and how long it's been simmering
+function pickNew(...opts) { let e = pick(...opts); if (e === lastEp) e = pick(...opts); lastEp = e; return e; }
+function resetPose() {
+  tw('lo', 1, 0.6); tw('sad', 0, 0.8); tw('wide', 0, 0.5); tw('sq', 0, 0.5); tw('wet', 0, 2);
+  tw('qv', 0, 0.5); tw('hp', 0, 1); tw('hr', 0, 1); tw('pup', 0, 1); tw('spark', 0, 1); tw('brow', 0, 0.8); tw('arch', 0, 0.8); tw('ang', 0, 0.6); smT = 0;
+}
+
+const MOODS = {
+  neutral: {
+    base() { resetPose(); setStyle({}); },
+    next(t) {
+      const ep = pickNew(['idle', 6], ['curious', 1], ['think', 1.2], ['flicker', 1], ['soft', 1]);
+      if (ep === 'curious') {          // something caught its attention
+        tw('wide', rr(0.25, 0.45), 0.15); tw('pup', 0.08, 0.4); if (rnd() < 0.5) browFlash(t, 0.4);
+        if (rnd() < 0.5) lookTo(t, rr(-10, 10) * D, rr(-4, 6) * D, rr(0.6, 1.2));
+        at(t + rr(0.8, 1.6), () => { tw('wide', 0, 0.7); tw('pup', 0, 1.5); });
+        return rr(3, 5);
+      }
+      if (ep === 'think') {            // look up and aside, narrow a little, come back
+        const h = rr(1.4, 2.8);
+        lookTo(t, (rnd() < 0.5 ? -1 : 1) * rr(8, 14) * D, rr(5, 10) * D, h);
+        tw('sq', 0.22, 0.5); tw('brow', rr(-0.3, 0.4), 0.5);
+        at(t + h, t => { tw('sq', 0, 0.6); tw('brow', 0, 0.8); saccade(t, ...contact()); if (rnd() < 0.5) blink(t); });
+        return h + rr(2, 3.5);
+      }
+      if (ep === 'flicker') { smT = rr(0.2, 0.35); at(t + rr(0.8, 1.8), () => { smT = 0; }); return rr(3, 5); }
+      if (ep === 'soft') { tw('lo', rr(0.84, 0.9), 1); at(t + rr(2, 4), () => tw('lo', 1, 1)); return rr(4, 6); }
+      return rr(3, 7);
+    },
+  },
+
+  happy: {
+    base() { resetPose(); smT = 0.9; setStyle({ awayP: 0.07, bMean: 2 }); st = 'rest'; },
+    next(t) {
+      if (st === 'smile') {            // ease back toward neutral for a while
+        st = 'rest'; smT = rr(0.02, 0.25); tw('sq', 0, 0.6); tw('hp', 0, 0.8);
+        return pick([rr(1.2, 2.5), 1], [rr(2.5, 5), 1.2]);
+      }
+      st = 'smile';
+      if (rnd() < 0.25) {              // a laugh: rapid squinting pulses, head bobbing
+        smT = rr(1, 1.12); tw('sq', 0.28, 0.15); tw('brow', 0.35, 0.2);
+        const n = 3 + Math.floor(rnd() * 4); let tt = t + 0.1;
+        for (let i = 0; i < n; i++) {
+          const ti = tt, a = rr(0.12, 0.22);
+          at(ti, t => { pulse(t, a); tw('hp', -rr(0.6, 1.3), 0.07); });
+          at(ti + 0.11, () => tw('hp', rr(0, 0.4), 0.1));
+          tt += rr(0.19, 0.3);
+        }
+        at(tt + 0.1, t => { tw('hp', 0, 0.6); tw('sq', 0.05, 0.8); tw('brow', 0, 1); smT = rr(0.8, 1); if (rnd() < 0.6) blink(t, 1, 0.9, 0.2); });
+        return (tt - t) + rr(1.5, 3.5);
+      }
+      smT = rr(0.65, 1.1);
+      const hold = rr(2.5, 6);
+      if (rnd() < 0.45) at(t + rr(0.2, 0.5), t => blink(t, 1, 1, 0.05));
+      for (let i = 0, n = Math.floor(rnd() * 3); i < n; i++) {
+        at(t + rr(0.6, hold), t => { pulse(t, rr(0.08, 0.2)); if (rnd() < 0.3) at(t + 0.12, t => blink(t, 1, 0.9, 0.12)); });
+      }
+      return hold;
+    },
+  },
+
+  sleepy: {
+    base() {
+      resetPose(); tw('lo', 0.62, 1);
+      setStyle({ awayP: 0.2, awayAmp: [4, 10], awayDY: -4 * D, fix: 1.6, drift: 2, sacc: 0.6, mouth: false, bMean: 2.4, bSpeed: 0.5, bHold: 0.2 });
+      st = 'drowsy';
+    },
+    next(t) {
+      switch (st) {
+        case 'drowsy': {               // heavy lids, slow blinks
+          tw('lo', rr(0.5, 0.72), rr(0.8, 1.5)); tw('hp', -rr(0, 1), 1.5); tw('brow', rr(0.2, 0.45), 1.2); tw('hr', 0, 1.5); tw('wide', 0, 0.8);
+          st = pick(['doze', 7], ['yawn', 1.5], ['drowsy', 1.5]);
+          return rr(2, 5);
+        }
+        case 'doze': {                 // lids sink, fighting it with little flutters
+          const target = rr(0.1, 0.25), dur = rr(3, 5.5);
+          tw('lo', target, rr(1.4, 2.4)); tw('hp', -rr(2, 3.5), 2.2); tw('brow', rr(0.5, 0.8), 1.4); tw('hr', rr(-1.5, 1.5), 3);
+          glide(t, gz.cx * 0.5, -rr(5, 10) * D, rr(2, 3)); gz.hold = t + dur;
+          for (let i = 0, n = Math.floor(rnd() * 3); i < n; i++) {
+            const ft = t + rr(1, dur - 0.5);
+            at(ft, () => tw('lo', target + rr(0.15, 0.35), 0.12));
+            at(ft + rr(0.2, 0.4), () => tw('lo', target, rr(0.8, 1.4)));
+          }
+          st = pick(['asleep', 5.5], ['catch', 3], ['drowsy', 1.5]);
+          return dur;
+        }
+        case 'asleep': {               // gone: lids shut, head sinks
+          tw('lo', 0, 0.6); tw('hp', -rr(4, 6.5), 1.6); tw('brow', -0.25, 1.2); gz.hold = t + 99;
+          st = 'jolt';
+          return rr(1.2, 4);
+        }
+        case 'catch': {                // catches itself before nodding off
+          tw('lo', rr(0.6, 0.75), 0.2); tw('hp', -0.5, 0.35); tw('hr', 0, 0.8); tw('brow', 0.7, 0.15);
+          gz.hold = 0; saccade(t, ...contact()); at(t + 0.3, t => blink(t, 1, 1));
+          st = 'drowsy';
+          return rr(1.5, 3);
+        }
+        case 'jolt': {                 // snaps awake: wide eyes, head up, quick looks, fast blinks
+          tw('lo', 1, 0.05); tw('wide', rr(0.6, 1), 0.05); tw('brow', 0.5, 0.06); at(t + 1.4, () => tw('brow', 0.25, 1.5)); tw('hp', 1.8, 0.1); tw('hr', 0, 0.3); tw('pup', -0.1, 0.15);
+          gz.hold = 0; saccade(t, rr(-9, 9) * D, rr(-3, 5) * D); gz.hold = t + 0.3;
+          at(t + 0.3, t => { tw('hp', 0, 0.5); saccade(t, ...contact()); gz.hold = t + 0.35; });
+          at(t + 0.6, t => blink(t, 1, 1.5));
+          at(t + rr(0.85, 1), t => blink(t, 1, 1.5));
+          at(t + 1.1, () => { tw('wide', 0, 0.9); tw('pup', 0, 1.5); });
+          at(t + rr(1.6, 2.4), () => tw('lo', rr(0.75, 0.85), 1.5));
+          st = 'drowsy';
+          return rr(3, 4.5);
+        }
+        case 'yawn': {                 // eyes squeeze shut, then open watery
+          const h = rr(1.4, 2);
+          tw('sq', 0.55, 0.5); tw('lo', 0.05, 0.6); tw('hp', 1.5, 0.8); tw('brow', 0.6, 0.6);
+          at(t + h, () => { tw('sq', 0, 0.5); tw('lo', 0.7, 0.6); tw('hp', 0, 1); tw('wet', 0.8, 0.4); });
+          at(t + h + 0.5, t => blink(t, 1, 1.3));
+          at(t + h + 0.85, t => blink(t, 1, 1.3));
+          at(t + h + 1, () => tw('wet', 0, 4));
+          st = 'drowsy';
+          return h + rr(2, 3);
+        }
+      }
+      st = 'drowsy'; return 1;
+    },
+  },
+
+  // Flirty: all about eye contact. It holds your gaze while the intensity builds,
+  // gets shy and looks away with a bashful smile, waits (peeking to see if you're
+  // still looking), then looks back up into your eyes — over and over, never the same.
+  flirty: {
+    base() {
+      resetPose(); tw('lo', 0.62, 0.8); tw('sq', 0.1, 0.8); tw('arch', 0.5, 1); smT = 0.45;
+      setStyle({ awayP: 0, fix: 1.4, bMean: 3.4, bSpeed: 0.6, bHold: 0.1, bSoft: true, onBlink: sultryBlink, mouthP: 0.18 });
+      st = 'gaze';
+    },
+    next(t) {
+      switch (st) {
+        case 'gaze': {                 // holding eye contact: lids lift, pupils widen
+          style.home = [0, 0]; style.mouthP = 0.12; style.fix = 1.8; style.drift = 0.7;
+          if (t - lastDesire > 15 && rnd() < 0.2) { st = 'desire'; return 0.01; }
+          const dur = pick([rr(1.5, 2.5), 1], [rr(2.5, 4.5), 2.5], [rr(4.5, 7), 1.3]);
+          tw('lo', rr(0.66, 0.76), dur * 0.8); tw('pup', rr(0.08, 0.14), dur);
+          tw('hp', rr(-0.6, 0), 1.2); tw('hr', rr(-0.6, 0.6), 1.5); smT = rr(0.35, 0.5);
+          if (dur > 2.5 && rnd() < 0.5) at(t + rr(1, dur - 0.6), rnd() < 0.7 ? slowBlink : flutter);
+          st = 'break';
+          return dur;
+        }
+        case 'break': {                // too intense: a quick, smiling glance away
+          const sx = rnd() < 0.5 ? -1 : 1, kind = pick(['glance', 5], ['down', 3], ['side', 2]);
+          const ax = (kind === 'glance' ? rr(4, 9) : kind === 'down' ? rr(2, 5) : rr(10, 15)) * sx;
+          const ay = kind === 'down' ? -rr(5, 8) : -rr(1, 4);
+          style.home = [ax * D, ay * D]; style.mouthP = 0;
+          lookTo(t, ax * D, ay * D, rr(0.4, 0.7));
+          tw('lo', rr(0.55, 0.62), 0.25); tw('hp', -rr(0.2, 0.8), 0.5); tw('hr', sx * rr(0.5, 1.5), 0.8); tw('pup', 0.06, 1.5);
+          pulse(t + 0.1, rr(0.2, 0.35)); smT = rr(0.65, 0.85);   // bashful smile — it's happy, not sad
+          st = 'away';
+          return rr(0.4, 0.7);
+        }
+        case 'desire': {               // rare: deep, steady eye contact and a sultry, heavy-lidded look
+          lastDesire = t;
+          const dur = rr(5, 8);
+          style.home = [0, 0]; style.fix = 3.2; style.drift = 0.4; style.mouthP = 0;
+          lookTo(t, ...contact(), 0.6, 'glide', 0.5);
+          tw('lo', rr(0.5, 0.58), 1.4); tw('sq', 0.2, 1.4); tw('pup', rr(0.18, 0.24), 2.5);
+          tw('hp', -rr(1.2, 2), 1.8); tw('hr', rr(-1.2, 1.2), 2); smT = rr(0.18, 0.3); tw('brow', -0.25, 1.4); tw('arch', 0.9, 1.4);
+          // a slow, lingering glance down to the lips and back up
+          const lt = t + rr(1.5, dur - 3), lh = rr(0.7, 1.2);
+          at(lt, t => { lookTo(t, gz.side * 0.6 * D, -4.5 * D, lh + 0.6, 'glide', rr(0.45, 0.6)); tw('lo', 0.46, 0.5); });
+          at(lt + 0.5 + lh, t => { lookTo(t, ...contact(), 1.5, 'glide', rr(0.5, 0.7)); tw('lo', rr(0.52, 0.58), 0.7); });
+          if (rnd() < 0.7) at(t + rr(1, dur - 1), t => { if (Math.abs(t - lt) > 1.6) blink(t, 1, 0.32, rr(0.2, 0.35), true); });   // very slow blink
+          at(t + dur - 0.3, () => { tw('sq', 0.1, 1); tw('pup', 0.1, 2); tw('brow', 0, 1.2); tw('arch', 0.5, 1.2); style.fix = 1.4; style.drift = 1; });
+          st = rnd() < 0.55 ? 'break' : 'soften';
+          return dur;
+        }
+        case 'soften': {               // tension melts into a smile instead of looking away
+          smT = rr(0.6, 0.8); pulse(t, rr(0.12, 0.2)); tw('lo', 0.66, 0.8); tw('hp', -0.4, 1.2);
+          if (rnd() < 0.6) at(t + rr(0.3, 0.6), slowBlink);
+          st = 'gaze';
+          return rr(1.5, 2.5);
+        }
+        case 'away': {                 // waiting; sometimes peeks up to check
+          const dur = pick([rr(0.3, 0.8), 3], [rr(0.8, 1.5), 2], [rr(1.5, 2.2), 0.5]);
+          smT = rr(0.55, 0.7);
+          const n = dur > 1.2 ? pick([0, 2], [1, 2]) : 0;
+          for (let i = 0; i < n; i++) {
+            const pt = t + rr(0.3, Math.max(0.4, dur - 0.6)), back = rr(0.3, 0.5);
+            at(pt, t => { lookTo(t, rr(-1, 1) * D, -rr(2, 4) * D, back + 0.1); tw('lo', 0.56, 0.15); });
+            at(pt + back, t => { lookTo(t, style.home[0] + rr(-2, 2) * D, style.home[1], 0.4); tw('lo', 0.58, 0.3); });
+          }
+          st = 'return';
+          return dur;
+        }
+        case 'return': {               // looks back up into their eyes, lids lifting through the lashes
+          style.home = [0, 0];
+          lookTo(t, ...contact(), 0.8, rnd() < 0.6 ? 'glide' : 'saccade', rr(0.35, 0.6));
+          tw('lo', rr(0.8, 0.9), 0.3); at(t + 0.5, () => tw('lo', rr(0.62, 0.7), 1.2));
+          tw('hp', rnd() < 0.4 ? -rr(0.5, 1) : 0, 1.2);   // sometimes the head stays dipped, eyes up
+          tw('hr', rr(-0.5, 0.5), 1.2);
+          pulse(t + 0.25, rr(0.1, 0.2)); smT = rr(0.4, 0.55);
+          if (rnd() < 0.3) at(t + 0.15, t => browFlash(t, rr(0.4, 0.7)));
+          if (rnd() < 0.25) at(t + rr(0.6, 1), slowBlink);
+          else if (rnd() < 0.2) at(t + rr(0.5, 0.8), flutter);
+          else if (rnd() < 0.15) at(t + rr(0.7, 1.1), t => {   // rare wink
+            smT = 0.9; tw('sq', 0.45, 0.08); blink(t, 1, 0.9, rr(0.25, 0.35));
+            at(t + 0.6, () => tw('sq', 0.1, 0.4)); at(t + 1.3, () => { smT = 0.5; });
+          });
+          st = 'gaze';
+          return rr(0.6, 1);
+        }
+      }
+      st = 'gaze'; return 1;
+    },
+  },
+
+  // Cute: big sparkly eyes and wide pupils, a soft smile that pushes the lower lid up,
+  // head tilts, beaming "^^" eye-smiles, quick bright double blinks, curious little looks.
+  cute: {
+    base() {
+      resetPose(); tw('wide', 0.28, 0.6); tw('pup', 0.32, 1.2); tw('brow', 0.25, 1); tw('spark', 1, 0.8); tw('hp', -0.6, 1); smT = 0.25;
+      setStyle({ awayP: 0, fix: 1.6, drift: 0.7, sacc: 1.15, mouthP: 0.05, bMean: 2.2, bSpeed: 1.25, bDouble: 0.35 });
+    },
+    next(t) {
+      const ep = pickNew(['gaze', 3], ['tilt', 2.2], ['beam', 2], ['blinky', 1], ['curious', 1.5], ['bashful', 1]);
+      tw('wide', rr(0.22, 0.35), 0.5); tw('pup', rr(0.3, 0.38), 1.5); smT = rr(0.2, 0.32);
+      if (ep === 'tilt') {             // head tilts to one side, eyes stay on you
+        const side = rnd() < 0.5 ? -1 : 1, h = rr(1.5, 3);
+        tw('hr', side * rr(3.5, 6), rr(0.25, 0.4)); tw('hp', -rr(0.6, 1.4), 0.4); tw('pup', 0.42, 0.6);
+        pulse(t + 0.2, rr(0.08, 0.15));
+        if (rnd() < 0.5) at(t + rr(0.2, 0.5), t => blink(t, 1, 1.5));
+        at(t + h, () => tw('hr', rnd() < 0.35 ? -side * rr(2, 4) : 0, rr(0.35, 0.6)));
+        return h + rr(1, 2);
+      }
+      if (ep === 'beam') {             // a big happy "^^" eye-smile with a little bounce
+        const h = rr(1.2, 2.5);
+        smT = rr(0.62, 0.78); tw('sq', 0.12, 0.15); tw('wide', 0, 0.2);   // (a soft eye-smile: the lower lid lifts, but not over the pupil)
+        at(t + 0.05, () => tw('hp', 1, 0.08)); at(t + 0.2, () => tw('hp', -0.5, 0.15));
+        for (let i = 0, n = Math.floor(rr(0, 3)); i < n; i++) at(t + rr(0.3, h), t => pulse(t, rr(0.05, 0.1)));
+        if (rnd() < 0.4) at(t + rr(0.3, 0.8), t => blink(t, 1, 1.2, 0.08));
+        at(t + h, () => { smT = rr(0.2, 0.3); tw('sq', 0, 0.5); tw('wide', 0.28, 0.6); tw('hp', -0.6, 0.8); });
+        return h + rr(1.2, 2.2);
+      }
+      if (ep === 'blinky') {           // quick bright blinks: two or three in a row
+        for (let i = 0, n = rnd() < 0.6 ? 2 : 3; i < n; i++) at(t + i * rr(0.22, 0.3), t => blink(t, 1, 1.6));
+        pulse(t + 0.1, 0.1);
+        return rr(1.5, 3);
+      }
+      if (ep === 'curious') {          // something caught its eye — look, then back to you
+        const h = rr(0.5, 1.1);
+        lookTo(t, rr(-12, 12) * D, rr(-4, 7) * D, h);
+        tw('wide', 0.5, 0.12); tw('hr', rr(-3, 3), 0.4); tw('pup', 0.42, 0.4); browFlash(t, 0.5);
+        at(t + h, t => { lookTo(t, ...contact(), 1); pulse(t + 0.15, rr(0.12, 0.2)); tw('wide', 0.3, 0.6); if (rnd() < 0.5) at(t + 0.2, t => blink(t, 1, 1.5)); });
+        return h + rr(1.5, 2.5);
+      }
+      if (ep === 'bashful') {          // a quick, smiley glance down and straight back
+        const h = rr(0.35, 0.7);
+        lookTo(t, rr(-5, 5) * D, -rr(5, 8) * D, h);
+        smT = rr(0.45, 0.6); tw('wide', 0.1, 0.2);
+        at(t + h, t => { lookTo(t, ...contact(), 1); tw('wide', 0.3, 0.4); at(t + 0.8, () => { smT = rr(0.25, 0.35); }); });
+        return h + rr(1.5, 2.5);
+      }
+      tw('hr', rr(-1, 1), 1.5);
+      return rr(2, 4);
+    },
+  },
+
+  // Curious: an eye exploring the room. It hops between points of interest, and when
+  // something grabs it the pupil swells, the lids and brow lift, the head leans in,
+  // and it studies the thing in little hops — checking back with you now and then.
+  curious: {
+    base() {
+      resetPose(); tw('wide', 0.12, 0.6); tw('pup', 0.12, 1.5); tw('brow', 0.15, 1);
+      setStyle({ awayP: 0.35, awayAmp: [8, 18], awayDY: 1 * D, fix: 0.8, sacc: 1.1, mouthP: 0.05, bMean: 2.8, bDouble: 0.05 });
+    },
+    next(t) {
+      const ep = pickNew(['scan', 3], ['spot', 3], ['track', 1.4], ['peer', 1.2], ['you', 1.3]);
+      const spot = () => [(rnd() < 0.5 ? -1 : 1) * rr(6, 20) * D, rr(-7, 9) * D];
+      // study a point: a few small hops around it, the pupil staying wide while interested
+      const study = (t, [x, y], dur) => {
+        const t0end = t + dur;
+        lookTo(t, x, y, dur);
+        for (let tt = t + rr(0.35, 0.7); tt < t + dur - 0.3; tt += rr(0.3, 0.75)) {
+          at(tt, t => lookTo(t, x + rr(-2.5, 2.5) * D, y + rr(-1.8, 1.8) * D, Math.max(0.2, t0end - t)));
+        }
+      };
+      tw('wide', rr(0.08, 0.18), 1); tw('pup', rr(0.1, 0.16), 2.5); tw('brow', rr(0.1, 0.2), 1.2); tw('sq', 0, 0.8);
+      if (ep === 'scan') {             // looking around: several fixations at different spots
+        let tt = t;
+        for (let i = 0, n = 2 + Math.floor(rr(0, 3)); i < n; i++) {
+          const h = rr(0.5, 1.3), p = spot();
+          at(tt, t => { lookTo(t, ...p, h); tw('hr', rr(-1.5, 1.5), 0.8); });
+          tt += h;
+        }
+        return tt - t + rr(0.3, 1);
+      }
+      if (ep === 'spot') {             // something catches its eye: pupil swells, it leans in and studies
+        const p = spot(), dur = rr(2, 4.5);
+        lookTo(t, ...p, 0.4);
+        tw('wide', rr(0.4, 0.6), 0.1); browFlash(t, 0.5); tw('pup', rr(0.38, 0.5), 0.6);
+        at(t + 0.4, t => { study(t, p, dur); tw('wide', rr(0.2, 0.3), 0.8); tw('hp', -rr(0.8, 1.6), 0.6); tw('hr', Math.sign(p[0]) * rr(1.5, 3.5), 0.7); tw('brow', 0.3, 0.6); });
+        if (rnd() < 0.45) {          // "did you see that?" — a look at you, then back to it
+          at(t + 0.4 + dur, t => { lookTo(t, ...contact(), rr(0.6, 1)); browFlash(t, 0.4); pulse(t + 0.1, rr(0.06, 0.12)); });
+          at(t + 0.4 + dur + rr(0.8, 1.2), t => study(t, p, rr(1, 2)));
+          at(t + 0.4 + dur + 2.5, () => { tw('hp', 0, 1); tw('hr', 0, 1.2); tw('pup', 0.15, 3); });
+          return dur + rr(3.5, 4.5);
+        }
+        at(t + 0.4 + dur, t => { tw('hp', 0, 1); tw('hr', 0, 1.2); tw('pup', 0.15, 3); if (rnd() < 0.5) blink(t); });
+        return dur + rr(0.8, 1.5);
+      }
+      if (ep === 'track') {            // follows something moving across: a slow pursuit
+        const sx = rnd() < 0.5 ? -1 : 1, y0 = rr(-4, 6) * D, y1 = y0 + rr(-4, 4) * D, dur = rr(1.8, 3.2);
+        lookTo(t, -sx * rr(10, 16) * D, y0, 0.35);
+        tw('pup', rr(0.3, 0.4), 0.6); tw('wide', 0.3, 0.15); tw('brow', 0.3, 0.3);
+        at(t + 0.35, t => { glide(t, sx * rr(10, 18) * D, y1, dur); gz.hold = t + dur + 0.3; tw('hr', sx * 2, dur); });
+        at(t + 0.35 + dur + 0.3, () => tw('hr', 0, 1));
+        return dur + rr(1, 1.8);
+      }
+      if (ep === 'peer') {             // something far off: narrows to make it out
+        const p = spot(), dur = rr(1.8, 3);
+        lookTo(t, ...p, 0.3);
+        at(t + 0.3, t => { study(t, p, dur); tw('sq', rr(0.25, 0.35), 0.5); tw('brow', -rr(0.15, 0.3), 0.5); tw('pup', 0.3, 0.8); tw('hp', -0.8, 0.8); });
+        at(t + 0.3 + dur, t => { tw('sq', 0, 0.4); tw('wide', 0.35, 0.15); browFlash(t, 0.5); tw('hp', 0, 1); });   // ah, got it
+        return dur + rr(1.2, 2);
+      }
+      // checks in with you, interested in you too
+      lookTo(t, ...contact(), rr(1.2, 2.5));
+      tw('pup', rr(0.2, 0.28), 1); tw('hr', rr(-2.5, 2.5), 0.8);
+      if (rnd() < 0.5) at(t + rr(0.2, 0.6), t => browFlash(t, 0.35));
+      return rr(1.8, 3);
+    },
+  },
+
+  // Angry: knitted brows, the upper lid pressing down, the lower lid tense. In Alive the anger comes in
+  // waves — it simmers (irritated, glancing away, the odd eye roll), builds (the scowl deepens step by step,
+  // the gaze locks on, pupils pin), peaks (a flare, a stare-down, a huff), then cools off with a breath out
+  // and a look away — and builds again, never quite the same way.
+  angry: {
+    base() {
+      resetPose(); tw('ang', 0.75, 0.6); tw('sq', 0.22, 0.6); tw('pup', -0.14, 1); tw('hp', -1, 1);
+      setStyle({ awayP: 0.04, awayAmp: [5, 10], fix: 2.4, drift: 0.5, sacc: 1.25, mouthP: 0, bMean: 4.8, bSpeed: 1.2, bDouble: 0 });
+      st = 'calm'; angLvl = 0.55; angN = 0;
+    },
+    next(t) {
+      const setLvl = (l, tau) => {   // one dial for the whole face
+        angLvl = clamp(l, 0.3, 1.05);
+        tw('ang', angLvl, tau); tw('sq', 0.05 + 0.27 * angLvl, tau); tw('pup', -0.2 * angLvl, tau * 1.5);
+        tw('hp', -0.3 - 1.4 * angLvl, tau * 1.3);
+        style.fix = 2.6 - 1.6 * angLvl; style.awayP = 0.18 * (1 - angLvl); style.bMean = 3 + 2.5 * angLvl;
+      };
+      tw('wide', 0, 0.5); tw('lo', 1, 0.6);
+      switch (st) {
+        case 'calm': {                 // irritated but contained
+          if (angN === 0) setLvl(rr(0.4, 0.55), 2);
+          angN++;
+          if (angN > 1 + Math.floor(rr(0, 2.5))) { st = 'build'; angN = 0; }
+          const ep = pickNew(['idle', 3], ['side', 1.5], ['roll', 1], ['twitch', 1]);
+          if (ep === 'side') {         // an annoyed side-eye
+            const sx = rnd() < 0.5 ? -1 : 1, h = rr(0.8, 1.6);
+            lookTo(t, sx * rr(12, 18) * D, -rr(1, 3) * D, h);
+            tw('lo', rr(0.8, 0.88), 0.25); tw('hr', -sx * rr(1, 2), 0.5);
+            at(t + h, t => { lookTo(t, ...contact(), 1); tw('lo', 1, 0.2); tw('hr', 0, 0.6); });
+            return h + rr(1.2, 2.2);
+          }
+          if (ep === 'roll') {         // rolls its eyes: up and across, a slow blink, back to you
+            const sx = rnd() < 0.5 ? -1 : 1;
+            tw('lo', 0.9, 0.3);
+            lookTo(t, sx * 6 * D, 14 * D, 0.5, 'glide', 0.3);
+            at(t + 0.35, t => lookTo(t, -sx * 8 * D, 11 * D, 0.5, 'glide', 0.35));
+            at(t + 0.8, t => blink(t, 1, 0.6, 0.15));
+            at(t + 1.2, t => { lookTo(t, ...contact(), 1, 'glide', 0.25); tw('lo', 1, 0.5); });
+            return rr(2.5, 3.5);
+          }
+          if (ep === 'twitch') {       // the lower lid jumps a few times
+            for (let i = 0, n = 2 + Math.floor(rr(0, 3)); i < n; i++) {
+              const tt = t + i * rr(0.18, 0.35);
+              at(tt, () => tw('qv', 1, 0.03)); at(tt + 0.12, () => tw('qv', 0, 0.08));
+            }
+            return rr(1.8, 2.8);
+          }
+          return rr(2, 3.5);
+        }
+        case 'build': {                // it's getting to it: each step the scowl deepens and the gaze locks on
+          setLvl(angLvl + rr(0.12, 0.22), rr(0.8, 1.4));
+          lookTo(t, ...contact(), rr(0.6, 1.2));
+          if (angLvl > 0.7 && rnd() < 0.6) {   // a surge: knits harder, then eases back a little
+            const tt = t + rr(0.3, 1.2);
+            at(tt, () => { tw('ang', angLvl + 0.12, 0.12); tw('sq', 0.4, 0.15); });
+            at(tt + rr(0.35, 0.6), () => { tw('ang', angLvl, 0.5); tw('sq', 0.05 + 0.27 * angLvl, 0.5); });
+          }
+          if (angLvl > 0.6 && rnd() < 0.25) {  // sizes you up: a slow look down and back into your eyes
+            lookTo(t, (rnd() - 0.5) * 6 * D, -rr(9, 13) * D, 0.9, 'glide', rr(0.35, 0.5));
+            at(t + rr(0.6, 0.9), t => lookTo(t, ...contact(), 1, 'glide', rr(0.45, 0.6)));
+          }
+          if (angLvl >= 0.95) st = 'peak';
+          return rr(1.4, 2.6);
+        }
+        case 'peak': {                 // boiling over
+          const ep = pick(['flare', 1.2], ['stare', 1], ['huff', 1]);
+          st = 'cool';
+          if (ep === 'flare') {        // fury: eyes go wide under the knitted brows, head jerks up
+            tw('wide', rr(0.35, 0.5), 0.06); tw('ang', 1.1, 0.08); tw('sq', 0, 0.06); tw('pup', -0.24, 0.2); tw('hp', 0.8, 0.08);
+            lookTo(t, ...contact(), 1.5);
+            at(t + rr(0.8, 1.4), () => { tw('wide', 0, 0.6); setLvl(1, 0.8); });
+            return rr(2.4, 3.4);
+          }
+          if (ep === 'stare') {        // the stare-down: head lowers, glaring up from under the brows
+            const h = rr(1.8, 3);
+            lookTo(t, ...contact(), h);
+            tw('hp', -rr(2.5, 3.5), 1.1); tw('ang', 1.05, 1); tw('pup', -0.25, 1); tw('lo', 0.94, 1);
+            return h + 0.5;
+          }
+          // huff: head jerks, a hard squeezed blink, a flick away and straight back
+          tw('hp', 1, 0.07); at(t + 0.15, () => tw('hp', -1.4, 0.3));
+          at(t + 0.05, t => { blinkCur = null; blink(t, 1, 1.6, 0.06); tw('sq', 0.45, 0.08); });
+          at(t + 0.4, t => { tw('sq', 0.3, 0.4); lookTo(t, (rnd() < 0.5 ? -1 : 1) * rr(5, 9) * D, rr(-2, 2) * D, 0.3); });
+          at(t + 0.75, t => lookTo(t, ...contact(), 1.2));
+          return rr(2, 2.8);
+        }
+        case 'cool': {                 // it passes: a breath out, a look away, the face loosens
+          setLvl(rr(0.38, 0.5), rr(2, 3));
+          tw('lo', 0.86, 0.6); at(t + 1.2, () => tw('lo', 1, 1.2));
+          tw('hp', 0.4, 0.8); at(t + 1, () => tw('hp', -0.6, 1.5));   // head lifts on the exhale, then settles
+          const sx = rnd() < 0.5 ? -1 : 1;
+          lookTo(t + 0.2, sx * rr(6, 12) * D, -rr(4, 8) * D, rr(1, 1.8), 'glide', 0.6);
+          at(t + rr(0.4, 0.8), t => blink(t, 1, 0.7, 0.12));
+          at(t + rr(1.8, 2.6), t => lookTo(t, ...contact(), 0.8, 'glide', 0.5));
+          st = 'calm'; angN = 0;
+          return rr(3, 4.5);
+        }
+      }
+      st = 'calm'; return 1;
+    },
+  },
+
+  sad: {
+    base() {
+      resetPose(); tw('sad', 0.9, 1); tw('lo', 0.86, 1); tw('wet', 0.25, 2); tw('pup', 0.06, 2); tw('hp', -1, 1.5);
+      setStyle({ home: [2 * D, -9 * D], awayP: 0.12, awayAmp: [4, 9], awayDY: -3 * D, fix: 1.8, sacc: 0.75, mouth: false,
+                 bMean: 2.8, bSpeed: 0.6, bHold: 0.12, drift: 1.4 });
+      firstWell = now + rr(4, 7);
+    },
+    next(t) {
+      const ep = firstWell && t >= firstWell ? 'well'
+        : pickNew(['down', 3.5], ['up', 2], ['heavy', 1.5], ['well', 1.4], ['sigh', 1]);
+      if (ep === 'down') {             // downcast, gaze wandering low
+        style.home = [rr(-6, 6) * D, -rr(8, 13) * D];
+        tw('sad', rr(0.8, 1), 1.2); tw('lo', rr(0.8, 0.88), 1.2);
+        return rr(3, 6);
+      }
+      if (ep === 'up') {               // looks up at you, brows pleading, then back down
+        const h = rr(1.5, 3);
+        lookTo(t, gz.side * 0.8 * D, rr(-0.4, 0.4) * D, h, 'glide', rr(0.6, 0.9));
+        tw('sad', 1.15, 0.7); tw('lo', 0.95, 0.7); tw('hp', 0, 1);
+        if (rnd() < 0.5) at(t + h * 0.6, t => blink(t, 1, 0.6, 0.2));
+        at(t + h, t => { glide(t, ...style.home, rr(0.8, 1.2)); gz.hold = t + 1.5; tw('sad', 0.9, 1.2); tw('lo', 0.86, 1.2); tw('hp', -1, 1.5); });
+        return h + rr(1.5, 2.5);
+      }
+      if (ep === 'heavy') { blink(t, 1, 0.5, rr(0.4, 0.8)); at(t + 1.2, () => tw('lo', rr(0.78, 0.84), 1)); return rr(2.5, 4); }
+      if (ep === 'well') {             // eyes fill, lower lid trembles, a tear may fall
+        firstWell = 0;
+        tw('wet', 1, 1.5); tw('qv', 1, 1); tw('sad', 1.1, 1);
+        if (!tear && rnd() < 0.8) at(t + rr(2.5, 3.5), spawnTear);
+        at(t + rr(3.8, 4.6), t => blink(t, 1, 0.55, 0.3));
+        at(t + 5.5, () => { tw('qv', 0, 1.2); tw('wet', 0.35, 4); tw('sad', 0.9, 2); });
+        return rr(7, 9);
+      }
+      // sigh: head sinks, lids drop, then recover
+      tw('hp', -2.5, 0.9); tw('lo', 0.74, 0.9);
+      at(t + rr(1.4, 2), t => { tw('hp', -1, 1.4); tw('lo', 0.86, 1.4); blink(t, 1, 0.6, 0.1); });
+      return rr(3.5, 5);
+    },
+  },
+};
+
+let moodNext = 0;
+function enterMood(id) {
+  expr = id; Q = []; pulses = []; st = ''; lastEp = ''; gz.hold = 0; gz.away = false;
+  MOODS[id].base();
+  moodNext = now + rr(0.4, 1.2);
+}
+function stepMood(t) {
+  if (anim !== 'alive') { Q = []; return; }
+  runQ(t);
+  if (REACT.sleep || t < REACT.busy) { moodNext = Math.max(moodNext, t + 0.5); return; }
+  if (t >= moodNext) moodNext = t + MOODS[expr].next(t);
+}
+
+// Head: slow sway, breathing, and a slight turn toward where the eyes go.
+const head = { x: 0, y: 0 };
+
+// ─── Menu ─────────────────────────────────────────────────────────────────────
+const store = { get: k => { try { return localStorage.getItem('eye.' + k); } catch { return null; } },
+                set: (k, v) => { try { localStorage.setItem('eye.' + k, v); } catch {} } };
+let eyeId = params.get('eye') || store.get('eye');
+if (eyeId === 'photo') eyeId = 'aricita';   // renamed preset
+if (!EYES[eyeId]) eyeId = 'classic';
+applyEye(eyeId);
+const eyeButtons = Object.entries(EYES).map(([id, e]) => {
+  const b = document.createElement('button');
+  b.textContent = e.name;
+  b.addEventListener('click', () => {
+    if (id === eyeId) return;
+    eyeId = id; store.set('eye', id); syncEye();
+    drawTo(0, 1.1 * DRAW.p, () => { applyEye(eyeId); drawTo(1, 2.4); });   // erase, swap the model, draw it back
+  });
+  document.getElementById('eyeSeg').appendChild(b);
+  return [b, id];
+});
+function syncEye() { for (const [b, id] of eyeButtons) b.setAttribute('aria-pressed', id === eyeId); }
+syncEye();
+
+STYLE = params.get('style') || store.get('style');
+if (STYLE === 'pewds' && params.get('style') !== 'pewds') STYLE = 'anime';   // hidden from the menu; only by URL
+if (!['marker', 'anime', 'pewds', 'sharingan', 'paint'].includes(STYLE)) STYLE = 'ink';
+let styleId = STYLE;   // the chosen style (STYLE itself flips mid-transition)
+// page colour per style (anime: flat skin); eased so it fades across a style switch
+const BG = { ink: [0.949, 0.929, 0.894], marker: [0.985, 0.984, 0.978], anime: [0.925, 0.812, 0.776], pewds: [0.925, 0.812, 0.776], sharingan: [0.894, 0.851, 0.796], paint: [0.91, 0.9, 0.93] };
+const bgCol = [...BG[STYLE]];
+const styleButtons = [['ink', 'Ink'], ['marker', 'Marker'], ['anime', 'Anime'], ['sharingan', 'Sharingan'], ['paint', 'Face Paint']].map(([id, name]) => {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.addEventListener('click', () => {
+    if (id === styleId) return;
+    styleId = id; store.set('style', id); syncStyle();
+    drawTo(0, 1.1 * DRAW.p, () => { STYLE = styleId; drawTo(1, 2.4); });   // erase, switch style, draw back in
+  });
+  document.getElementById('styleSeg').appendChild(b);
+  return [b, id];
+});
+function syncStyle() { for (const [b, id] of styleButtons) b.setAttribute('aria-pressed', id === styleId); }
+syncStyle();
+
+BROW_ON = (params.get('brow') || store.get('brow') || 'on') !== 'off';
+const browButtons = [['on', 'On'], ['off', 'Off']].map(([id, name]) => {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.addEventListener('click', () => { BROW_ON = id === 'on'; store.set('brow', id); syncBrow(); });
+  document.getElementById('browSeg').appendChild(b);
+  return [b, id];
+});
+function syncBrow() { for (const [b, id] of browButtons) b.setAttribute('aria-pressed', (id === 'on') === BROW_ON); }
+syncBrow();
+
+// Effects (post-processing, after the butterfly project): on/off toggles that combine freely
+const FX = { grain: false, riso: false, kaleido: false, chroma: false, dither: false, comic: false };
+const FX_LIST = [['grain', 'Grain'], ['riso', 'Riso'], ['kaleido', 'Kaleido'], ['chroma', 'Chroma'], ['dither', 'Dither'], ['comic', 'Comic']];
+for (const [id] of FX_LIST) FX[id] = (params.get(id) || store.get('fx.' + id) || 'off') === 'on';
+const fxButtons = FX_LIST.map(([id, name]) => {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.addEventListener('click', () => { FX[id] = !FX[id]; store.set('fx.' + id, FX[id] ? 'on' : 'off'); syncFx(); });
+  document.getElementById('fxSeg').appendChild(b);
+  return [b, id];
+});
+function syncFx() { for (const [b, id] of fxButtons) b.setAttribute('aria-pressed', FX[id]); }
+syncFx();
+const postOn = () => FX.grain || FX.riso || FX.kaleido || FX.chroma || FX.dither || FX.comic;
+
+// Lines: clean, or a hand-drawn "boil"
+const WOBBLE = { off: 0, subtle: 1.4, strong: 3.2 };
+let wobble = params.get('wobble') || store.get('wobble');
+if (!(wobble in WOBBLE)) wobble = 'subtle';
+const wobButtons = [['off', 'Clean'], ['subtle', 'Subtle'], ['strong', 'Strong']].map(([id, name]) => {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.addEventListener('click', () => { wobble = id; store.set('wobble', id); syncWob(); });
+  document.getElementById('wobSeg').appendChild(b);
+  return [b, id];
+});
+function syncWob() { for (const [b, id] of wobButtons) b.setAttribute('aria-pressed', id === wobble); }
+syncWob();
+
+const EXPRS = [['neutral', 'Neutral'], ['happy', 'Happy'], ['sleepy', 'Sleepy'], ['flirty', 'Flirty'], ['cute', 'Cute'], ['curious', 'Curious'], ['angry', 'Angry'], ['sad', 'Sad']];
+let expr = { smile: 'happy' }[params.get('expr')] || params.get('expr') || store.get('expr');
+if (!MOODS[expr]) expr = 'neutral';
+const exprButtons = EXPRS.map(([id, name]) => {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.addEventListener('click', () => { if (expr !== id) enterMood(id); store.set('expr', id); syncExpr(); });
+  document.getElementById('exprSeg').appendChild(b);
+  return [b, id];
+});
+function syncExpr() { for (const [b, id] of exprButtons) b.setAttribute('aria-pressed', id === expr); }
+syncExpr();
+
+const ANIMS = [['none', 'None'], ['blink', 'Blink'], ['alive', 'Alive']];
+let anim = params.get('anim') || store.get('anim');
+if (!ANIMS.some(a => a[0] === anim)) anim = 'alive';
+const animSeg = document.getElementById('animSeg');
+const animButtons = ANIMS.map(([id, name]) => {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.addEventListener('click', () => {
+    anim = id; store.set('anim', id);
+    if (id !== 'none') nextBlink = Math.min(nextBlink, now + 0.4);   // start soon after switching on
+    enterMood(expr);   // restart the mood (static modes just hold its base pose)
+    syncAnim();
+  });
+  animSeg.appendChild(b);
+  return [b, id];
+});
+function syncAnim() { for (const [b, id] of animButtons) b.setAttribute('aria-pressed', id === anim); }
+syncAnim();
+enterMood(expr);
+
+const menuBtn = document.getElementById('menuBtn'), menu = document.getElementById('menu');
+function setMenu(open) { menu.hidden = !open; menuBtn.setAttribute('aria-expanded', open); }
+menuBtn.addEventListener('click', () => setMenu(menu.hidden));
+document.addEventListener('pointerdown', e => {
+  if (!menu.hidden && !menu.contains(e.target) && !menuBtn.contains(e.target)) setMenu(false);
+});
+document.addEventListener('click', e => { const b = e.target.closest('button'); if (b) b.blur(); });   // keep Space for blinking
+addEventListener('keydown', e => { if (e.code === 'Escape') setMenu(false); });
+
+// ─── Camera ───────────────────────────────────────────────────────────────────
+const YAW0 = 0, PITCH0 = 4 * D;
+let yaw = YAW0, pitch = PITCH0, yawT = YAW0, pitchT = PITCH0;
+function lookAt(e, t, up) {
+  const z = nrm(sub(e, t)), x = nrm(cross(up, z)), y = cross(z, x);
+  return new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, e), -dot(y, e), -dot(z, e), 1]);
+}
+function persp(fovy, asp, n, f) {
+  const t = 1 / Math.tan(fovy / 2);
+  return new Float32Array([t / asp, 0, 0, 0, 0, t, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0]);
+}
+
+let drag = null;
+cv.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY }; cv.setPointerCapture(e.pointerId); cv.classList.add('drag'); });
+cv.addEventListener('pointermove', e => {
+  if (!drag) return;
+  yawT = clamp(yawT - (e.clientX - drag.x) * 0.006, -75 * D, 75 * D);
+  pitchT = clamp(pitchT + (e.clientY - drag.y) * 0.006, -45 * D, 45 * D);
+  drag = { x: e.clientX, y: e.clientY };
+});
+const endDrag = () => { drag = null; cv.classList.remove('drag'); };
+cv.addEventListener('pointerup', endDrag);
+cv.addEventListener('pointercancel', endDrag);
+cv.addEventListener('dblclick', () => { yawT = YAW0; pitchT = PITCH0; });
+addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); blink(now); } });
+
+// ─── Reactive ────────────────────────────────────────────────────────────────
+// Layered over whichever mood is playing:
+//  · it looks at the cursor, and holds eye contact while the cursor is near the eye
+//  · clicking near the eye pokes it: it flinches and squeezes shut, then eyes you warily
+//  · a fast mouse movement startles it wide
+//  · left idle (or when the cursor leaves the page) it gets drowsy, dozes, falls asleep;
+//    any movement wakes it with a jolt
+const REACT = { on: false, inside: false, mx: 0, my: 0, moved: -9, active: 0, vs: 0, lastEv: 0, tx: 0, ty: 0, near: false,
+                sleep: 0, busy: 0, calm: 0, pokes: [], down: null };
+const resumeMood = t => at(t, () => enterMood(expr));
+function reactWake(t, hard) {
+  const was = REACT.sleep; REACT.sleep = 0;
+  if (!was) return;
+  Q = []; blinkCur = null; gz.hold = 0;
+  if (hard) {   // the jolt from Sleepy: wide eyes, head snaps up, quick look round, fast blinks
+    tw('lo', 1, 0.05); tw('sq', 0, 0.1); tw('wide', rr(0.7, 1), 0.05); tw('brow', 0.6, 0.06); tw('hp', 1.8, 0.1); tw('hr', 0, 0.3); tw('pup', -0.1, 0.15);
+    saccade(t, rr(-9, 9) * D, rr(-3, 5) * D); gz.hold = t + 0.3;
+    at(t + 0.3, t => { tw('hp', 0, 0.5); saccade(t, REACT.near || !REACT.inside ? 0 : REACT.tx, REACT.near || !REACT.inside ? 0 : REACT.ty); gz.hold = t + 0.35; });
+    at(t + 0.6, t => blink(t, 1, 1.5)); at(t + rr(0.85, 1), t => blink(t, 1, 1.5));
+    at(t + 1.1, () => { tw('wide', 0, 0.9); tw('pup', 0, 1.5); tw('brow', 0.2, 1.2); });
+    REACT.busy = t + 2.6; resumeMood(t + 2.6);
+  } else {      // only drowsy: lids lift, a little "oh, hi" brow flash and a blink
+    tw('lo', 1, 0.25); tw('hp', 0, 0.6); tw('brow', 0.5, 0.1); at(t + 0.4, () => tw('brow', 0, 0.5));
+    at(t + 0.15, t => blink(t, 1, 1.2));
+    REACT.busy = t + 1.2; resumeMood(t + 1.2);
+  }
+}
+function reactPoke(t) {
+  if (REACT.sleep) { reactWake(t, true); return; }
+  REACT.pokes = REACT.pokes.filter(p => t - p < 8); REACT.pokes.push(t);
+  const n = REACT.pokes.length, grumpy = Math.min(1, (n - 1) / 3);   // keep poking and it gets crosser
+  Q = []; pulses = []; smT = 0; blinkCur = null;
+  // flinch: squeeze shut hard, head jerks back, brow crunches down
+  blink(t, 1, 2.4, rr(0.35, 0.55) + 0.15 * grumpy);
+  tw('sq', 0.9, 0.05); tw('brow', -0.55, 0.06); tw('hp', 1.8, 0.07); tw('hr', (rnd() < 0.5 ? -1 : 1) * rr(1.5, 3), 0.1); tw('wide', 0, 0.05); tw('sad', 0, 0.2);
+  at(t + 0.18, () => tw('hp', 0.9, 0.3));
+  // then opens warily: narrowed, brow low, eyeing you
+  at(t + 0.75 + 0.15 * grumpy, t => {
+    tw('sq', 0.32 + 0.15 * grumpy, 0.25); tw('lo', 0.8 - 0.08 * grumpy, 0.3); tw('brow', -0.35 - 0.2 * grumpy, 0.3); tw('pup', -0.06, 0.6); tw('hr', 0, 1.2);
+    gz.hold = 0; saccade(t, ...contact()); gz.hold = t + 9;
+  });
+  const look = t + rr(1.4, 1.9);   // a suspicious glance at the cursor (the hand that poked it), then back at you
+  at(look, t => { if (REACT.inside && !REACT.near) saccade(t, REACT.tx, REACT.ty); });
+  at(look + rr(0.4, 0.6), t => saccade(t, ...contact()));
+  if (rnd() < 0.5) at(look + 1.1, t => blink(t, 1, 0.8, 0.05));
+  const end = t + 3.6 + 1.5 * grumpy;
+  at(end - 0.6, () => { tw('sq', 0, 0.8); tw('brow', 0, 1); tw('lo', 1, 0.8); tw('hp', 0, 1); tw('pup', 0, 1.5); gz.hold = 0; });
+  REACT.busy = end; resumeMood(end);
+}
+function reactStartle(t) {
+  REACT.calm = t + 3;
+  Q = []; pulses = []; smT = 0; blinkCur = null;
+  tw('wide', rr(0.8, 1), 0.04); tw('lo', 1, 0.04); tw('sq', 0, 0.05); tw('brow', 0.8, 0.05); tw('pup', 0.22, 0.15); tw('hp', 1.3, 0.07); tw('sad', 0, 0.2);
+  gz.hold = 0; if (REACT.inside) saccade(t, REACT.tx, REACT.ty);
+  at(t + rr(0.7, 1), t => blink(t, 1, 1.4));
+  at(t + 1.2, () => { tw('wide', 0, 0.9); tw('brow', 0, 1); tw('hp', 0, 0.8); tw('pup', 0, 2); });
+  REACT.busy = t + 1.4; resumeMood(t + 2);
+}
+function reactActivity(wakeHard = true) {
+  REACT.active = now;
+  if (REACT.on && REACT.sleep) reactWake(now, wakeHard && REACT.sleep >= 2);
+}
+addEventListener('pointermove', e => {
+  const t = now, S = Math.min(innerWidth, innerHeight);
+  const dts = Math.max(0.008, (e.timeStamp - REACT.lastEv) / 1000), d = Math.hypot(e.clientX - REACT.mx, e.clientY - REACT.my);
+  REACT.vs = dts > 0.2 ? 0 : 0.5 * REACT.vs + 0.5 * d / dts;
+  REACT.lastEv = e.timeStamp; REACT.mx = e.clientX; REACT.my = e.clientY; REACT.moved = t; REACT.inside = true;
+  const sleeping = REACT.sleep;
+  reactActivity();
+  if (REACT.on && !sleeping && !drag && anim === 'alive' && REACT.vs > 3.5 * S && t > REACT.calm && t > REACT.busy) reactStartle(t);
+});
+document.documentElement.addEventListener('pointerleave', () => { REACT.inside = false; });
+addEventListener('blur', () => { REACT.inside = false; });
+addEventListener('keydown', () => reactActivity());
+addEventListener('wheel', () => reactActivity(), { passive: true });
+cv.addEventListener('pointerdown', e => { REACT.down = { x: e.clientX, y: e.clientY, t: e.timeStamp }; reactActivity(); });
+cv.addEventListener('pointerup', e => {   // a click (not an orbit drag) near the eye is a poke
+  const d = REACT.down; REACT.down = null;
+  if (!d || !REACT.on || anim !== 'alive' || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 6 || e.timeStamp - d.t > 400) return;
+  const S = Math.min(innerWidth, innerHeight);
+  if (Math.hypot(e.clientX - REACT.ex, e.clientY - REACT.ey) < 0.36 * S) reactPoke(now);
+});
+// every frame: where the cursor is relative to the eye on screen, and how long you've been gone
+function reactFrame(t, V, P) {
+  // project the front of the eye opening to the screen
+  const c = [0, 1, 2, 3].map(i => V[4 + i] * 0.02 + V[8 + i] * 1.05 + V[12 + i]), cl = [0, 1, 3].map(i => P[i] * c[0] + P[4 + i] * c[1] + P[8 + i] * c[2] + P[12 + i] * c[3]);
+  REACT.ex = (cl[0] / cl[2] * 0.5 + 0.5) * innerWidth; REACT.ey = (0.5 - cl[1] / cl[2] * 0.5) * innerHeight;
+  const S = Math.min(innerWidth, innerHeight), nx = (REACT.mx - REACT.ex) / S, ny = (REACT.my - REACT.ey) / S;
+  REACT.near = Math.hypot(nx, ny) < 0.1;
+  REACT.tx = clamp(Math.atan(nx * 1.6), -30 * D, 30 * D); REACT.ty = clamp(Math.atan(-ny * 1.6), -20 * D, 20 * D);
+  if (!REACT.on || anim !== 'alive') return;
+  // idle → drowsy → dozing → asleep (sooner when the cursor has left the page or the tab is hidden)
+  const away = !REACT.inside || document.hidden, idle = (t - REACT.active) * (away ? 2.5 : 1);
+  const stage = idle > 40 ? 3 : idle > 27 ? 2 : idle > 15 ? 1 : 0;
+  if (stage <= REACT.sleep) return;
+  REACT.sleep = stage; Q = []; pulses = []; smT = 0;
+  if (stage === 1) {         // drowsy: heavy lids, slow blinks, gaze sagging
+    resetPose(); tw('lo', 0.6, 2.5); tw('hp', -1, 2.5); tw('brow', 0.3, 2);
+    setStyle({ awayP: 0.2, awayAmp: [4, 10], awayDY: -4 * D, fix: 1.6, drift: 2, sacc: 0.6, mouth: false, bMean: 2.4, bSpeed: 0.5, bHold: 0.2 });
+    glide(t, gz.cx * 0.5, -rr(3, 6) * D, 2.5); gz.hold = t + 3;
+  } else if (stage === 2) {  // dozing: lids sink, head drops, the odd flutter fighting it
+    tw('lo', rr(0.12, 0.22), 2.2); tw('hp', -rr(2.5, 3.5), 2.5); tw('hr', rr(-1.5, 1.5), 3); tw('brow', 0.6, 1.6);
+    glide(t, gz.cx * 0.5, -rr(6, 10) * D, 2.5); gz.hold = t + 99;
+    for (let i = 0; i < 3; i++) { const ft = t + rr(3, 11); at(ft, () => tw('lo', rr(0.35, 0.5), 0.12)); at(ft + rr(0.25, 0.4), () => tw('lo', 0.15, 1.2)); }
+  } else {                   // asleep
+    tw('lo', 0, 0.8); tw('hp', -rr(4.5, 6.5), 1.8); tw('brow', -0.25, 1.2); gz.hold = t + 999;
+  }
+}
+
+const reactSeg = document.getElementById('reactSeg');
+REACT.on = (params.get('react') || store.get('react') || 'off') === 'on';
+const reactButtons = [['off', 'Off'], ['on', 'On']].map(([id, name]) => {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.addEventListener('click', () => {
+    REACT.on = id === 'on'; store.set('react', id); REACT.active = now;
+    if (REACT.on && anim !== 'alive') animButtons.find(([, a]) => a === 'alive')[0].click();   // reacting needs a living eye
+    if (!REACT.on && (REACT.sleep || REACT.busy > now)) { REACT.sleep = 0; REACT.busy = 0; enterMood(expr); }
+    syncReact();
+  });
+  reactSeg.appendChild(b);
+  return [b, id];
+});
+function syncReact() {
+  for (const [b, id] of reactButtons) b.setAttribute('aria-pressed', (id === 'on') === REACT.on);
+  document.getElementById('hint').textContent = 'drag: orbit · double-click: reset view · space: blink' + (REACT.on ? ' · click the eye: poke' : '');
+}
+syncReact();
+
+// ─── Post-processing ─────────────────────────────────────────────────────────
+// With an effect on, the frame is drawn off-screen (multisampled, so it keeps the same antialiasing),
+// resolved to a texture, then a final full-screen pass applies the effects on the way to the screen.
+const post = { w: 0, h: 0 };
+function postTargets(W, H) {
+  if (post.w === W && post.h === H) return;
+  if (post.ms) { gl.deleteFramebuffer(post.ms); gl.deleteRenderbuffer(post.msCol); gl.deleteRenderbuffer(post.msDep); gl.deleteFramebuffer(post.fbo); gl.deleteTexture(post.tex); }
+  const samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES));
+  post.ms = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, post.ms);
+  post.msCol = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, post.msCol);
+  gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.RGBA8, W, H);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, post.msCol);
+  post.msDep = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, post.msDep);
+  gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, W, H);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, post.msDep);
+  post.tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, post.tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  post.fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, post.fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, post.tex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  post.w = W; post.h = H;
+}
+const postProg = prog(`#version 300 es
+out vec2 uv;
+void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); uv = p; gl_Position = vec4(p * 2. - 1., 0., 1.); }`, `#version 300 es
+precision highp float;
+in vec2 uv; out vec4 o;
+uniform sampler2D scene; uniform vec2 res; uniform float time, grainOn, risoOn, kaleidoOn, chromaOn, ditherOn, comicOn; uniform vec3 bg; uniform uint frame;
+// PCG-style integer hash of (pixel, frame): no visible structure, and a fresh pattern every frame
+uvec3 pcg3d(uvec3 v) {
+  v = v * 1664525u + 1013904223u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  v ^= v >> 16u;
+  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+  return v;
+}
+float lum(vec3 c) { return dot(c, vec3(.333)); }
+// one halftone screen: round dots on a rotated grid, sized by coverage
+float dots(vec2 px, float coverage, float cell, float ang) {
+  vec2 g = mat2(cos(ang), -sin(ang), sin(ang), cos(ang)) * px / cell;
+  float rad = sqrt(clamp(coverage, 0., 1.)) * .75;
+  return smoothstep(rad + .7 / cell, rad - .7 / cell, length(fract(g) - .5));
+}
+// 8×8 Bayer threshold (bit-interleave form), centred in (0, 1)
+float bayer8(uvec2 p) {
+  uint x = p.x & 7u, y = p.y & 7u, xy = x ^ y;
+  uint v = ((xy & 1u) << 5) | ((y & 1u) << 4) | ((xy & 2u) << 2) | ((y & 2u) << 1) | ((xy & 4u) >> 1) | ((y & 4u) >> 2);
+  return (float(v) + .5) / 64.;
+}
+void main() {
+  vec2 U = uv;
+  // Dither: chunky pixels (about 3 CSS px), so everything is sampled at the block's centre
+  float blk = max(1., floor(res.y / 270.));
+  uvec2 cellId = uvec2(gl_FragCoord.xy / blk);
+  if (ditherOn > .5) U = (vec2(cellId) + .5) * blk / res;
+  float aspect = res.x / res.y;
+  if (kaleidoOn > .5) {
+    // Kaleidoscope: every direction folded into one mirrored 30° wedge round the centre (6-fold),
+    // slowly turning so the pattern keeps evolving.
+    vec2 c = (U - .5) * vec2(aspect, 1.);
+    float seg = 6.2831853 / 6., a = mod(atan(c.y, c.x) + time * .06, seg);
+    a = min(a, seg - a);
+    U = length(c) * vec2(cos(a), sin(a)) / vec2(aspect, 1.) + .5;
+  }
+  vec3 col = texture(scene, U).rgb;
+  if (chromaOn > .5) {
+    // Chromatic aberration: a cheap lens focuses red, green and blue at slightly different sizes,
+    // so edges get red/blue fringes that widen towards the frame's edge (clean at the centre).
+    vec2 d = U - .5;
+    float r = length(d * vec2(aspect, 1.));
+    vec2 off = d * (.006 + .022 * r);
+    col.r = texture(scene, U + off).r;
+    col.b = texture(scene, U - off).b;
+  }
+  if (comicOn > .5) {
+    // Comic print: punchy flat colours in a few steps, Ben-Day dots for the mid-tone shading,
+    // solid black for the darks, and a bold ink outline wherever the picture changes sharply.
+    const vec3 ink = vec3(.07, .06, .09);
+    float s = res.y / 1600.;
+    vec2 o = 2.5 * s / res;
+    float lL = lum(texture(scene, U - vec2(o.x, 0.)).rgb), lR = lum(texture(scene, U + vec2(o.x, 0.)).rgb);
+    float lD = lum(texture(scene, U - vec2(0., o.y)).rgb), lU = lum(texture(scene, U + vec2(0., o.y)).rgb);
+    float edge = length(vec2(lR - lL, lU - lD));
+    // boost saturation by pushing the weaker channels away from the strongest one, so the colour
+    // gets purer without losing brightness (plus a small lift); the page itself is left alone
+    float mx = max(col.r, max(col.g, col.b));
+    vec3 pop = clamp((mx - (mx - col) * 1.6) * 1.1, 0., 1.);
+    vec3 c = mix(col, pop, smoothstep(.02, .1, length(col - bg)));
+    // posterise each channel on its own, in steps of the page colour: the channels band at different
+    // places, so gradients pick up shifted-hue bands (blue paint gets purple ones). Brightness is kept
+    // by the saturation lift above and the lighter dots below (page -> itself)
+    c = min(floor(c / bg * 3. + .5) / 3. * bg, 1.);
+    float tone = lum(col) / lum(bg);
+    float cov = smoothstep(.85, .15, tone) * .5;
+    float shade = cov > .01 ? dots(gl_FragCoord.xy, cov, 15. * s, .785) : 0.;   // (none at all on the bare page)
+    c = mix(c, c * .6, shade);   // dots are a deeper shade of the same colour, not black
+    c = mix(c, ink, smoothstep(.13, .06, tone));
+    col = mix(c, ink, smoothstep(.07, .16, edge));
+  }
+  if (risoOn > .5) {
+    // Riso print: two inks on cream stock, each a halftone at its own angle. Black carries the
+    // darks; fluorescent pink the colour (iris, paint) and a ghost of the black that's slipped out
+    // of register, as on a real two-drum print.
+    const vec3 paper = vec3(.953, .941, .91);
+    vec2 px = U * res;
+    float cell = 5. * res.y / 1600.;
+    // (ink is measured against the style's own background, which prints as bare paper)
+    float L0 = lum(bg) - .03;
+    float dark = clamp((L0 - lum(col)) / (L0 - .06), 0., 1.);
+    float chroma = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));
+    float sat = smoothstep(.12, .45, chroma - (max(bg.r, max(bg.g, bg.b)) - min(bg.r, min(bg.g, bg.b))));
+    vec2 mis = vec2(1., -.7) * 4. / res;
+    float ghost = clamp((L0 - lum(texture(scene, U + mis).rgb)) / (L0 - .06), 0., 1.) * .6;
+    float k = dots(px, dark, cell, .785);
+    float m = dots(px + vec2(2.5, -1.5) * res.y / 1600., max(sat, ghost), cell, .262);
+    vec3 riso = paper;
+    riso = mix(riso, riso * vec3(1., .35, .62), m * .9);
+    riso = mix(riso, riso * vec3(.16, .17, .22), k * .95);
+    col = riso;
+  }
+  if (ditherOn > .5) {
+    // Ordered (Bayer) dither to a few levels per channel, measured against the page colour so the
+    // background stays flat and only the drawing breaks into the pattern
+    const float L = 3.;
+    vec3 t = clamp(col / bg, 0., 1.15) * L;
+    col = min((floor(t) + step(vec3(bayer8(cellId)), fract(t))) / L * bg, 1.);
+  }
+  if (grainOn > .5) {   // film grain: a fresh pattern every frame, a touch stronger in the mid-tones than at paper-white
+    vec3 r = vec3(pcg3d(uvec3(uvec2(gl_FragCoord.xy), frame))) / 4294967295.;
+    float g = (r.x + r.y) - 1.;   // triangular: softer than flat white noise, like film grain
+    float l = dot(col, vec3(.333));
+    col += g * (.07 + .045 * (1. - abs(l * 2. - 1.)));
+  }
+  o = vec4(col, 1.);
+}`);
+const postVAO = gl.createVertexArray();
+function postComposite(W, H) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.colorMask(true, true, true, true);
+  gl.useProgram(postProg.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, post.tex);
+  gl.uniform1i(postProg.u.scene, 0); gl.uniform2f(postProg.u.res, W, H); gl.uniform1f(postProg.u.time, now);
+  gl.uniform1f(postProg.u.grainOn, FX.grain ? 1 : 0); gl.uniform1f(postProg.u.risoOn, FX.riso ? 1 : 0); gl.uniform1f(postProg.u.kaleidoOn, FX.kaleido ? 1 : 0); gl.uniform1f(postProg.u.chromaOn, FX.chroma ? 1 : 0); gl.uniform1f(postProg.u.ditherOn, FX.dither ? 1 : 0); gl.uniform1f(postProg.u.comicOn, FX.comic ? 1 : 0); gl.uniform3fv(postProg.u.bg, bgCol); gl.uniform1ui(postProg.u.frame, (post.frame = (post.frame || 0) + 1));
+  gl.bindVertexArray(postVAO); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.bindVertexArray(null);
+}
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  cv.width = Math.round(innerWidth * dpr); cv.height = Math.round(innerHeight * dpr);
+  pxScale = Math.min(cv.width, cv.height) / 850;
+}
+addEventListener('resize', resize); resize();
+
+// ─── Frame ────────────────────────────────────────────────────────────────────
+const fixedO = params.has('o') ? clamp(+params.get('o'), 0, 1) : null;
+let last = performance.now(), lastPaint = -1;
+// FPS counter (Display → FPS counter, or ?fps=1): frame rate and the slowest frame, every half second
+const fpsEl = document.getElementById('fps'), fpsBtn = document.getElementById('fpsBtn');
+let fpsOn = params.has('fps') ? params.get('fps') === '1' : store.get('fps') === '1';
+let fpsFrames = 0, fpsStart = performance.now(), fpsWorst = 0;
+function syncFps() {
+  fpsEl.hidden = !fpsOn; fpsBtn.setAttribute('aria-pressed', fpsOn);
+  fpsFrames = 0; fpsStart = performance.now(); fpsWorst = 0;
+  if (fpsOn) fpsEl.textContent = '… fps';
+}
+fpsBtn.addEventListener('click', () => { fpsOn = !fpsOn; syncFps(); store.set('fps', fpsOn ? '1' : '0'); });
+syncFps();
+function tickFps(t, frameMs) {
+  if (!fpsOn) return;
+  fpsFrames++; fpsWorst = Math.max(fpsWorst, frameMs);
+  const span = t - fpsStart;
+  if (span >= 500) {
+    fpsEl.textContent = `${Math.round(fpsFrames * 1000 / span)} fps\nworst ${fpsWorst.toFixed(1)} ms`;
+    fpsFrames = 0; fpsStart = t; fpsWorst = 0;
+  }
+}
+
+function frame(ms) {
+  tickFps(ms, ms - last);
+  const dt = Math.min(0.05, (ms - last) / 1000); last = ms; now += dt;
+  stepMood(now);
+  stepPose(dt);
+  updateSmile(now, dt);
+  updateGaze(now, dt);
+  const o = fixedO ?? blinkO(now);
+  const alive = anim === 'alive' ? 1 : 0;
+  const k = 1 - Math.exp(-dt * 10);
+  yaw += (yawT - yaw) * k; pitch += (pitchT - pitch) * k;
+  const hk = 1 - Math.exp(-dt * 2.5);
+  head.x += (gz.cx * 0.2 - head.x) * hk; head.y += (gz.cy * 0.15 - head.y) * hk;
+  const hx = alive * (1.2 * D * noise(now * 0.21, 3) + head.x);
+  const hy = alive * (0.8 * D * noise(now * 0.17, 4) + 0.25 * D * Math.sin(now * 2 * Math.PI / 4.3) + head.y) + pv('hp') * D;
+  const roll = alive * 0.8 * D * noise(now * 0.13, 5) + pv('hr') * D;
+
+  const W = cv.width, H = cv.height, asp = W / H, fov = 26 * D, tf = Math.tan(fov / 2);
+  const dist = Math.max(1.55 / tf, 2.2 / (tf * asp));
+  const T = [0, 0.08, 0.3];
+  const cy = yaw - hx, cp = pitch - hy;   // the head turning is the camera orbiting the other way
+  const eye = add(T, scl([Math.sin(cy) * Math.cos(cp), Math.sin(cp), Math.cos(cy) * Math.cos(cp)], dist));
+  const V = lookAt(eye, T, [Math.sin(roll), Math.cos(roll), 0]), P = persp(fov, asp, 0.1, 50);
+
+  // Gaze is relative to "looking at you": aim the eye at the camera, and keep it
+  // there as the head sways (like the eye's own stabilising reflex). Orbit and it follows you.
+  reactFrame(now, V, P);
+  const AX = clamp(Math.atan2(eye[0], eye[2]), -35 * D, 35 * D), AY = clamp(Math.atan2(eye[1], Math.hypot(eye[0], eye[2])), -25 * D, 25 * D);
+
+  GX = gz.x + AX; GY = gz.y + AY;
+  // during a blink the eyeball rolls up-and-in behind the lid (Bell's phenomenon)
+  EGX = GX - (1 - o) * 2 * D; EGY = GY + (1 - o) * 6 * D;
+  LT = alive * 0.5 * D * noise(now * 0.5, 8);
+  LO = clamp(pv('lo'), 0, 1); SAD = pv('sad'); ANG = pv('ang'); WIDE = pv('wide'); WET = pv('wet'); SPARK = pv('spark');
+  QV = pv('qv') * 0.7 * D * (0.6 * Math.sin(now * 37) + 0.4 * noise(now * 11, 12));
+  PK = 1 + alive * (0.07 * noise(now * 0.31, 6) + 0.03 * noise(now * 1.1, 7)) + 0.06 * SM - 0.04 * Math.abs(gz.y) / (10 * D) + pv('pup');
+  // the marker style is repainted ~10 times a second and held in between, like hand animation
+  const marker = STYLE === 'marker', step = Math.floor(now * (marker ? 10 : 12));
+  for (let i = 0; i < 3; i++) bgCol[i] += (BG[styleId][i] - bgCol[i]) * (1 - Math.exp(-dt / 0.9));   // eased every frame, painted when drawn
+  stepDraw();
+  if (marker && step === lastPaint) {   // (the held drawing still gets fresh grain)
+    if (postOn() && post.w === W && post.h === H) postComposite(W, H);
+    requestAnimationFrame(frame); return;
+  }
+  lastPaint = step;
+  if (postOn()) { postTargets(W, H); gl.bindFramebuffer(gl.FRAMEBUFFER, post.ms); } else gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, W, H);
+  // the paper colour fades between styles across the whole switch
+  gl.clearColor(...bgCol, 1);
+  gl.depthMask(true); gl.colorMask(true, true, true, true);   // (the last frame left depth writes off; an off-screen target isn't wiped for us)
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  // occluders: write depth only
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.depthMask(true);
+  gl.colorMask(false, false, false, false); gl.disable(gl.BLEND);
+  gl.useProgram(depthProg.p);
+  gl.uniformMatrix4fv(depthProg.u.u_v, false, V); gl.uniformMatrix4fv(depthProg.u.u_pr, false, P);
+  updateLid(lids[0], true, o); updateLid(lids[1], false, o);
+  if (isCel() || STYLE === 'paint') animePaint(V, P, o);   // anime: the occluders are painted (cel-shaded eyeball, skin lids)
+  else for (const m of [ball, lids[0], lids[1]]) { gl.bindVertexArray(m.vao); gl.drawElements(gl.TRIANGLES, m.count, gl.UNSIGNED_INT, 0); }
+
+  // ink
+  gl.colorMask(true, true, true, true); gl.depthMask(false);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  // in Marker the wobble setting controls the whole "boil": Clean holds one painting still,
+  // Subtle repaints it with small changes, Strong shakes everything much more
+  WB.amp = isCel() ? 0 : (marker ? MARKER_WOB[wobble] : WOBBLE[wobble]) * pxScale; WB.step = step; WB.line = 0;
+  WB.seed = marker && wobble === 'off' ? 0 : step; WB.jit = { off: 0, subtle: 1, strong: 2 }[wobble];
+  WB.right = [V[0], V[4], V[8]]; WB.up = [V[1], V[5], V[9]];       // camera axes (view matrix rows)
+  WB.wpp = 2 * dist * tf / H;                                     // world units per device pixel at the eye
+  if (marker) markerPaint(V, P, W, H, o);
+  gl.enable(gl.DEPTH_TEST);
+  buildLines(o);
+  GRP = null;
+  gl.useProgram(lineProg.p);
+  gl.uniformMatrix4fv(lineProg.u.u_v, false, V); gl.uniformMatrix4fv(lineProg.u.u_pr, false, P);
+  gl.uniform2f(lineProg.u.u_res, W, H);
+  gl.uniform1f(lineProg.u.u_bias, 0.015);
+  if (marker) gl.uniform3f(lineProg.u.u_col, ...PAL.black); else if (STYLE === 'paint') gl.uniform3f(lineProg.u.u_col, 0.05, 0.05, 0.1); else if (isCel()) gl.uniform3f(lineProg.u.u_col, ...(STYLE === 'sharingan' ? [0.1, 0.1, 0.15] : ANIME.ink)); else gl.uniform3f(lineProg.u.u_col, 0.106, 0.098, 0.09);
+  gl.bindVertexArray(lineVAO);
+  gl.bindBuffer(gl.ARRAY_BUFFER, lineVBO);
+  gl.bufferData(gl.ARRAY_BUFFER, lv.subarray(0, nv * STRIDE), gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, lineIBO);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, li.subarray(0, ni), gl.DYNAMIC_DRAW);
+  gl.drawElements(gl.TRIANGLES, ni, gl.UNSIGNED_INT, 0);
+  gl.bindVertexArray(null);
+  if (STYLE === 'paint') drawGlitter(V, P, o);
+  if (postOn()) {   // resolve the multisampled frame, then run the effects pass to the screen
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, post.ms); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, post.fbo);
+    gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    postComposite(W, H);
+  }
+
+  requestAnimationFrame(frame);
+}
+DRAW.p = 0; drawTo(1, 2.6);   // draw the eye in on load
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
